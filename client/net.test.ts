@@ -7,7 +7,7 @@ import {
   type PlayerPhysicsState,
   type PlayerSnapshot,
 } from '../shared/index';
-import { ControlsManager } from './controls';
+import { ControlsManager, SCOPE_SENSITIVITY_MULT, TOUCH_RAD_PER_PIXEL } from './controls';
 import {
   LocalPredictor,
   MAX_EXTRAPOLATION_MS,
@@ -500,5 +500,134 @@ describe('ControlsManager AWP scope snapshot race protection', () => {
       (globalThis as { document?: unknown }).document = prevDocument;
       (globalThis as { window?: unknown }).window = prevWindow;
     }
+  });
+});
+
+describe('ControlsManager mobile touch mode', () => {
+  function withMockDom(run: (target: HTMLElement) => void): void {
+    const noopTarget = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLElement;
+
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+
+    (globalThis as { document?: unknown }).document = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      pointerLockElement: null,
+      activeElement: null,
+    };
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    try {
+      run(noopTarget);
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDocument;
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+
+  it('samples continuous analog joystick, jump, fire, reload, crouch, and slot switch without Pointer Lock', () => {
+    withMockDom((target) => {
+      const controls = new ControlsManager(target);
+      controls.setGameplayActive(true);
+      controls.setTouchMode(true);
+      expect(controls.isTouchMode()).toBe(true);
+      expect(controls.isPointerLocked()).toBe(false);
+
+      // Inner-ring slow walk analog vector
+      controls.setTouchMove(0.32, -0.18, true);
+      const p1 = controls.sampleInput(1 / 60);
+      expect(p1.forward).toBeCloseTo(0.32, 5);
+      expect(p1.right).toBeCloseTo(-0.18, 5);
+      expect(p1.walk).toBe(true);
+      expect(p1.crouch).toBe(false);
+
+      // Full-speed diagonal run + quick tap fire & jump + crouch toggle
+      controls.setTouchMove(0.85, 0.52, false);
+      controls.setTouchFire(true);
+      controls.setTouchFire(false); // sub-frame tap must still register on next sample
+      controls.setTouchJump(true);
+      controls.setTouchJump(false);
+      expect(controls.toggleTouchCrouch()).toBe(true);
+      expect(controls.isTouchCrouched()).toBe(true);
+
+      const p2 = controls.sampleInput(1 / 60);
+      expect(p2.forward).toBeCloseTo(0.85, 5);
+      expect(p2.right).toBeCloseTo(0.52, 5);
+      expect(p2.walk).toBe(false);
+      expect(p2.fire).toBe(true);
+      expect(p2.jump).toBe(true);
+      expect(p2.crouch).toBe(true);
+
+      // Subsequent tick has consumed one-shot fire/jump taps while crouch remains toggled
+      const p3 = controls.sampleInput(1 / 60);
+      expect(p3.fire).toBe(false);
+      expect(p3.jump).toBe(false);
+      expect(p3.crouch).toBe(true);
+
+      // Reload & slot switch triggers
+      controls.triggerTouchReload();
+      controls.triggerTouchSlot(2);
+      const p4 = controls.sampleInput(1 / 60);
+      expect(p4.reload).toBe(true);
+      expect(p4.switchSlot).toBe(2);
+
+      // Reset clears joystick, fire, jump, and crouch
+      controls.setTouchFire(true);
+      controls.resetTouchInputs();
+      expect(controls.isTouchCrouched()).toBe(false);
+      const p5 = controls.sampleInput(1 / 60);
+      expect(p5.forward).toBe(0);
+      expect(p5.right).toBe(0);
+      expect(p5.fire).toBe(false);
+      expect(p5.crouch).toBe(false);
+
+      controls.dispose();
+    });
+  });
+
+  it('applies addTouchLook yaw/pitch convention, sensitivity, and AWP scope scaling, and respects overlay guard', () => {
+    withMockDom((target) => {
+      const controls = new ControlsManager(target);
+      controls.setGameplayActive(true);
+      controls.setTouchMode(true);
+      controls.setSensitivity(1.5);
+      controls.setLookAngles(0, 0);
+
+      // Drag right (+100px) -> yaw decreases (turn right); drag up (-50px) -> pitch increases (look up)
+      controls.addTouchLook(100, -50);
+      expect(controls.getYaw()).toBeCloseTo(-100 * 1.5 * TOUCH_RAD_PER_PIXEL, 5);
+      expect(controls.getPitch()).toBeCloseTo(50 * 1.5 * TOUCH_RAD_PER_PIXEL, 5);
+
+      // Enable AWP scope and verify scope sensitivity scaling
+      controls.syncWeaponState(1, true, false, false, 0);
+      expect(controls.toggleTouchScope()).toBe(true);
+      controls.setLookAngles(0, 0);
+      controls.addTouchLook(100, 0);
+      expect(controls.getYaw()).toBeCloseTo(
+        -100 * 1.5 * TOUCH_RAD_PER_PIXEL * SCOPE_SENSITIVITY_MULT,
+        5,
+      );
+
+      // Opening an overlay blocks touch look and resets continuous touch inputs
+      controls.setTouchMove(1, 0, false);
+      controls.setTouchCrouch(true);
+      controls.setUiOverlayOpen(true);
+      expect(controls.isTouchCrouched()).toBe(false);
+      const yawBefore = controls.getYaw();
+      controls.addTouchLook(120, 40);
+      expect(controls.getYaw()).toBeCloseTo(yawBefore, 6);
+      const blockedPkt = controls.sampleInput(1 / 60);
+      expect(blockedPkt.forward).toBe(0);
+      expect(blockedPkt.crouch).toBe(false);
+
+      controls.dispose();
+    });
   });
 });

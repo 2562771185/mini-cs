@@ -44,6 +44,7 @@ export interface HudCallbacks {
   onSendChat?: (text: string) => void;
   onRequestPointerLock?: () => void;
   onChatStateChange?: (open: boolean) => void;
+  onSelectSlot?: (slot: WeaponSlot) => void;
 }
 
 interface ActiveDamageArc {
@@ -116,6 +117,8 @@ export class HudView {
   private pauseMenuOpen = false;
   private matchEnded = false;
   private chatOpen = false;
+  private touchMode = false;
+  private lastSlotTouchMs = 0;
 
   private localPlayerId: string | null = null;
   private currentLoadout: Loadout = { ...DEFAULT_LOADOUT };
@@ -197,6 +200,7 @@ export class HudView {
   private readonly deathWeaponEl: HTMLSpanElement;
   private readonly deathHsEl: HTMLSpanElement;
   private readonly deathTimerEl: HTMLSpanElement;
+  private readonly deathHintEl: HTMLDivElement;
 
   // Chat refs
   private readonly chatContainerEl: HTMLDivElement;
@@ -383,8 +387,10 @@ export class HudView {
       const item = document.createElement('div');
       item.className = 'hud-slot-item';
       item.dataset.slot = String(def.slot);
+      item.dataset.testid = `hud-slot-${def.slot}`;
 
       const nameSpan = document.createElement('span');
+      nameSpan.className = 'hud-slot-label';
       nameSpan.textContent = def.defaultLabel;
       this.slotNameElements.set(def.slot, nameSpan);
 
@@ -401,6 +407,25 @@ export class HudView {
         item.appendChild(countSpan);
       }
       item.appendChild(numSpan);
+
+      item.addEventListener(
+        'touchstart',
+        (e) => {
+          if (!this.touchMode) return;
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+          this.lastSlotTouchMs = performance.now();
+          this.callbacks.onSelectSlot?.(def.slot);
+        },
+        { passive: false },
+      );
+      item.addEventListener('click', (e) => {
+        if (!this.touchMode) return;
+        if (performance.now() - this.lastSlotTouchMs < 450) return;
+        e.stopPropagation();
+        this.callbacks.onSelectSlot?.(def.slot);
+      });
+
       this.slotElements.set(def.slot, item);
       slotStrip.appendChild(item);
     }
@@ -480,11 +505,11 @@ export class HudView {
     rSuffix.textContent = '后自动复活';
     respawnRow.append(rPrefix, this.deathTimerEl, rSuffix);
 
-    const deathHint = document.createElement('div');
-    deathHint.className = 'death-hint';
-    deathHint.textContent = '按 B 切换武器配置';
+    this.deathHintEl = document.createElement('div');
+    this.deathHintEl.className = 'death-hint';
+    this.deathHintEl.textContent = '按 B 切换武器配置';
 
-    this.deathBannerEl.append(deathTitle, killerRow, respawnRow, deathHint);
+    this.deathBannerEl.append(deathTitle, killerRow, respawnRow, this.deathHintEl);
 
     // 13. In-Game Chat Box
     this.chatContainerEl = document.createElement('div');
@@ -604,6 +629,14 @@ export class HudView {
 
   public setPointerLocked(locked: boolean): void {
     this.pointerLocked = locked;
+    this.updatePointerLockBanner();
+  }
+
+  public setTouchMode(enabled: boolean): void {
+    this.touchMode = enabled;
+    this.deathHintEl.textContent = enabled
+      ? '点击右上角「菜单」切换武器配置'
+      : '按 B 切换武器配置';
     this.updatePointerLockBanner();
   }
 
@@ -926,6 +959,7 @@ export class HudView {
   private updatePointerLockBanner(): void {
     const shouldShow =
       this.visible &&
+      !this.touchMode &&
       !this.pointerLocked &&
       !this.pauseMenuOpen &&
       !this.chatOpen &&

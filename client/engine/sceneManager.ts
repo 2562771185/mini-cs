@@ -16,6 +16,22 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 /**
+ * Caps WebGL pixel ratio at 1.5 on coarse-pointer / touch mobile devices and narrow
+ * high-DPR viewports for steady landscape framerates, while preserving 2 on desktop.
+ */
+function computeTargetPixelRatio(): number {
+  const dpr = window.devicePixelRatio || 1;
+  const coarsePointer =
+    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  const touchPoints = typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0;
+  const minDim = Math.min(window.innerWidth || 0, window.innerHeight || 0);
+  const isNarrowHighDpr = minDim > 0 && minDim <= 520 && dpr > 1.5;
+  const isMobileTouch =
+    coarsePointer || (touchPoints && minDim > 0 && minDim <= 900) || isNarrowHighDpr;
+  return Math.min(dpr, isMobileTouch ? 1.5 : 2);
+}
+
+/**
  * Main Three.js 3D rendering coordinator for Mini-CS LAN.
  * Owns WebGLRenderer (ACESFilmic + PCFSoftShadowMap), world Scene, PerspectiveCamera
  * (matching shared/physics.ts YXZ convention), MapBuilder, RemotePlayerMeshes,
@@ -33,6 +49,8 @@ export class SceneManager {
 
   private resizeObserver: ResizeObserver | null = null;
   private readonly onWindowResize: () => void;
+  private readonly onOrientationChange: () => void;
+  private orientationResizeTimer: ReturnType<typeof setTimeout> | null = null;
 
   private builtMap: BuiltMap | null = null;
   private currentMap: MapDef | null = null;
@@ -52,7 +70,7 @@ export class SceneManager {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(computeTargetPixelRatio());
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.12;
     this.renderer.shadowMap.enabled = true;
@@ -64,6 +82,7 @@ export class SceneManager {
     canvas.style.width = '100%';
     canvas.style.height = '100%';
     canvas.style.display = 'block';
+    canvas.style.touchAction = 'none';
     this.container.appendChild(canvas);
 
     this.scene = new THREE.Scene();
@@ -88,7 +107,18 @@ export class SceneManager {
     this.renderer.setSize(width, height, false);
 
     this.onWindowResize = () => this.resize();
+    this.onOrientationChange = () => {
+      this.resize();
+      if (this.orientationResizeTimer !== null) {
+        clearTimeout(this.orientationResizeTimer);
+      }
+      this.orientationResizeTimer = setTimeout(() => {
+        this.orientationResizeTimer = null;
+        this.resize();
+      }, 140);
+    };
     window.addEventListener('resize', this.onWindowResize);
+    window.addEventListener('orientationchange', this.onOrientationChange);
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -337,13 +367,14 @@ export class SceneManager {
     }
   }
 
-  /** Resize renderer and both cameras cleanly to container bounds. */
+  /** Resize renderer, pixel ratio, and both cameras cleanly to container bounds. */
   resize(): void {
     if (this.disposed) return;
     const width = Math.max(1, this.container.clientWidth || window.innerWidth);
     const height = Math.max(1, this.container.clientHeight || window.innerHeight);
     const aspect = width / height;
 
+    this.renderer.setPixelRatio(computeTargetPixelRatio());
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
     this.viewmodel.setAspect(aspect);
@@ -356,6 +387,11 @@ export class SceneManager {
     this.disposed = true;
 
     window.removeEventListener('resize', this.onWindowResize);
+    window.removeEventListener('orientationchange', this.onOrientationChange);
+    if (this.orientationResizeTimer !== null) {
+      clearTimeout(this.orientationResizeTimer);
+      this.orientationResizeTimer = null;
+    }
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;

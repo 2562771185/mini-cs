@@ -18,10 +18,13 @@ import {
   saveStoredLoadout,
 } from './lobby';
 
+export type TouchModePreference = 'auto' | 'on' | 'off';
+
 export interface UISettings {
   sensitivity: number;
   masterVolume: number;
   muted: boolean;
+  touchMode: TouchModePreference;
 }
 
 export interface MatchEndInfo {
@@ -41,6 +44,8 @@ export interface ScoreboardCallbacks {
   onSensitivityChange?: (sensitivity: number) => void;
   onVolumeChange?: (volume: number) => void;
   onMuteChange?: (muted: boolean) => void;
+  onTouchModePreferenceChange?: (pref: TouchModePreference) => void;
+  onCloseScoreboard?: () => void;
   onRestartMatch?: () => void;
 }
 
@@ -60,11 +65,13 @@ interface ScoreboardRowData {
 const STORAGE_SENS_KEY = 'minics_sensitivity';
 const STORAGE_VOL_KEY = 'minics_volume';
 const STORAGE_MUTE_KEY = 'minics_muted';
+const STORAGE_TOUCH_MODE_KEY = 'minics_touch_mode';
 
 export function loadStoredSettings(): UISettings {
   let sensitivity = 1.0;
   let masterVolume = 0.7;
   let muted = false;
+  let touchMode: TouchModePreference = 'auto';
   try {
     const rawSens = localStorage.getItem(STORAGE_SENS_KEY);
     if (rawSens !== null && rawSens.trim() !== '') {
@@ -78,10 +85,12 @@ export function loadStoredSettings(): UISettings {
     }
     const m = localStorage.getItem(STORAGE_MUTE_KEY);
     if (m === 'true') muted = true;
+    const tm = localStorage.getItem(STORAGE_TOUCH_MODE_KEY);
+    if (tm === 'auto' || tm === 'on' || tm === 'off') touchMode = tm;
   } catch {
     // Ignore storage errors
   }
-  return { sensitivity, masterVolume, muted };
+  return { sensitivity, masterVolume, muted, touchMode };
 }
 
 function saveStoredSettings(settings: UISettings): void {
@@ -89,6 +98,7 @@ function saveStoredSettings(settings: UISettings): void {
     localStorage.setItem(STORAGE_SENS_KEY, settings.sensitivity.toFixed(2));
     localStorage.setItem(STORAGE_VOL_KEY, settings.masterVolume.toFixed(2));
     localStorage.setItem(STORAGE_MUTE_KEY, String(settings.muted));
+    localStorage.setItem(STORAGE_TOUCH_MODE_KEY, settings.touchMode);
   } catch {
     // Ignore storage errors
   }
@@ -130,6 +140,7 @@ export class ScoreboardMenuView {
   private readonly sbMapBadgeEl: HTMLSpanElement;
   private readonly sbLanChipEl: HTMLSpanElement;
   private readonly sbTimerEl: HTMLSpanElement;
+  private readonly sbCloseBtn: HTMLButtonElement;
   private readonly sbBodyEl: HTMLDivElement;
 
   // Match End DOM
@@ -154,6 +165,10 @@ export class ScoreboardMenuView {
   private readonly volSlider: HTMLInputElement;
   private readonly volValEl: HTMLSpanElement;
   private readonly muteToggleBtn: HTMLButtonElement;
+  private readonly touchModeBtns: Map<TouchModePreference, HTMLButtonElement> = new Map();
+  private readonly keyNoteEl: HTMLDivElement;
+  private readonly footerHintEl: HTMLSpanElement;
+  private touchMode = false;
 
   constructor(
     parent: HTMLElement,
@@ -197,7 +212,16 @@ export class ScoreboardMenuView {
     this.sbTimerEl = document.createElement('span');
     this.sbTimerEl.className = 'sb-timer tabular';
     this.sbTimerEl.textContent = '10:00';
-    metaRight.append(this.sbLanChipEl, this.sbTimerEl);
+    this.sbCloseBtn = document.createElement('button');
+    this.sbCloseBtn.type = 'button';
+    this.sbCloseBtn.className = 'mc-btn mc-btn-sm sb-close-btn hidden';
+    this.sbCloseBtn.dataset.testid = 'scoreboard-close-btn';
+    this.sbCloseBtn.textContent = '关闭';
+    this.sbCloseBtn.addEventListener('click', () => {
+      this.setScoreboardVisible(false);
+      this.callbacks.onCloseScoreboard?.();
+    });
+    metaRight.append(this.sbLanChipEl, this.sbTimerEl, this.sbCloseBtn);
 
     sbHeader.append(titleGroup, metaRight);
 
@@ -206,6 +230,12 @@ export class ScoreboardMenuView {
 
     sbCard.append(sbHeader, this.sbBodyEl);
     this.sbLayer.appendChild(sbCard);
+    this.sbLayer.addEventListener('click', (e) => {
+      if (this.touchMode && e.target === this.sbLayer) {
+        this.setScoreboardVisible(false);
+        this.callbacks.onCloseScoreboard?.();
+      }
+    });
 
     // =========================================================================
     // 2. Match End Overlay
@@ -472,16 +502,54 @@ export class ScoreboardMenuView {
     });
     muteRow.append(muteLbl, this.muteToggleBtn);
 
-    // Controls quick reminder
-    const keyNote = document.createElement('div');
-    keyNote.style.marginTop = 'auto';
-    keyNote.style.paddingTop = '10px';
-    keyNote.style.borderTop = '1px solid var(--border-subtle)';
-    keyNote.style.fontSize = '12px';
-    keyNote.style.color = 'var(--text-muted)';
-    keyNote.textContent = '快捷操作：WASD 移动 · Shift 静步 · Ctrl 蹲下 · R 换弹 · 1-5 切枪 · Tab 记分板 · T 聊天';
+    // Touch Controls Mode Selector (Auto / On / Off)
+    const touchRow = document.createElement('div');
+    touchRow.className = 'setting-row';
+    const touchHead = document.createElement('div');
+    touchHead.className = 'setting-head';
+    const touchLbl = document.createElement('span');
+    touchLbl.textContent = '触控操作';
+    touchHead.appendChild(touchLbl);
 
-    rightCol.append(settingsTitle, sensRow, volRow, muteRow, keyNote);
+    const touchSeg = document.createElement('div');
+    touchSeg.className = 'touch-mode-segmented';
+    touchSeg.dataset.testid = 'touch-mode-selector';
+
+    const touchOptions: ReadonlyArray<{ value: TouchModePreference; label: string }> = [
+      { value: 'auto', label: '自动' },
+      { value: 'on', label: '开启' },
+      { value: 'off', label: '关闭' },
+    ];
+    for (const opt of touchOptions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'touch-seg-btn';
+      btn.dataset.testid = `touch-mode-${opt.value}`;
+      btn.textContent = opt.label;
+      btn.addEventListener('click', () => {
+        if (this.settings.touchMode === opt.value) return;
+        this.settings = { ...this.settings, touchMode: opt.value };
+        this.syncTouchModeButtons();
+        saveStoredSettings(this.settings);
+        this.callbacks.onTouchModePreferenceChange?.(opt.value);
+      });
+      this.touchModeBtns.set(opt.value, btn);
+      touchSeg.appendChild(btn);
+    }
+    this.syncTouchModeButtons();
+    touchRow.append(touchHead, touchSeg);
+
+    // Controls quick reminder
+    this.keyNoteEl = document.createElement('div');
+    this.keyNoteEl.style.marginTop = 'auto';
+    this.keyNoteEl.style.paddingTop = '10px';
+    this.keyNoteEl.style.borderTop = '1px solid var(--border-subtle)';
+    this.keyNoteEl.style.fontSize = '12px';
+    this.keyNoteEl.style.color = 'var(--text-muted)';
+    this.keyNoteEl.textContent =
+      '快捷操作：WASD 移动 · Shift 静步 · Ctrl 蹲下 · R 换弹 · 1-5 切枪 · Tab 记分板 · T 聊天';
+
+    rightCol.append(settingsTitle, sensRow, volRow, muteRow, touchRow, this.keyNoteEl);
     pauseBody.append(leftCol, rightCol);
 
     // Footer
@@ -498,12 +566,12 @@ export class ScoreboardMenuView {
       this.callbacks.onLeaveRoom?.();
     });
 
-    const footerHint = document.createElement('span');
-    footerHint.style.fontSize = '12px';
-    footerHint.style.color = 'var(--text-muted)';
-    footerHint.textContent = '按 ESC 或点击「继续对战」锁定鼠标';
+    this.footerHintEl = document.createElement('span');
+    this.footerHintEl.style.fontSize = '12px';
+    this.footerHintEl.style.color = 'var(--text-muted)';
+    this.footerHintEl.textContent = '按 ESC 或点击「继续对战」锁定鼠标';
 
-    pauseFooter.append(leaveBtn, footerHint);
+    pauseFooter.append(leaveBtn, this.footerHintEl);
     pauseCard.append(pauseHeader, pauseBody, pauseFooter);
     this.pauseLayer.appendChild(pauseCard);
 
@@ -513,6 +581,29 @@ export class ScoreboardMenuView {
 
   public getSettings(): UISettings {
     return { ...this.settings };
+  }
+
+  public setTouchModePreference(pref: TouchModePreference): void {
+    this.settings = { ...this.settings, touchMode: pref };
+    this.syncTouchModeButtons();
+    saveStoredSettings(this.settings);
+  }
+
+  public setTouchMode(enabled: boolean): void {
+    this.touchMode = enabled;
+    this.sbCloseBtn.classList.toggle('hidden', !enabled);
+    this.keyNoteEl.textContent = enabled
+      ? '触控说明：左下摇杆移动 · 右屏滑动瞄准 · 按住右开火拖动可边射边瞄 · 底部 1-5 栏点按切枪'
+      : '快捷操作：WASD 移动 · Shift 静步 · Ctrl 蹲下 · R 换弹 · 1-5 切枪 · Tab 记分板 · T 聊天';
+    this.footerHintEl.textContent = enabled
+      ? '点击「继续对战」立即返回战场'
+      : '按 ESC 或点击「继续对战」锁定鼠标';
+  }
+
+  private syncTouchModeButtons(): void {
+    for (const [val, btn] of this.touchModeBtns.entries()) {
+      btn.classList.toggle('active', this.settings.touchMode === val);
+    }
   }
 
   public setLanUrlHint(url: string): void {

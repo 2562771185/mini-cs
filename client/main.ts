@@ -84,9 +84,11 @@ class MiniCSApp {
     this.controls = new ControlsManager(viewportEl);
     this.net = new NetClient();
 
-    // Sync persisted UI settings to controls & audio
+    // Sync persisted UI settings & touch mode to controls & audio
     const initialSettings = this.ui.getSettings();
     this.controls.setSensitivity(initialSettings.sensitivity);
+    this.controls.setTouchMode(this.ui.isTouchMode());
+    this.ui.setTouchCrouchState(this.controls.isTouchCrouched());
     this.audio.setMasterVolume(initialSettings.masterVolume);
     this.audio.setMuted(initialSettings.muted);
 
@@ -96,6 +98,7 @@ class MiniCSApp {
 
     viewportEl.addEventListener('click', this.onViewportClick);
     window.addEventListener('pointerdown', this.onFirstGesture, { passive: true });
+    window.addEventListener('touchstart', this.onFirstGesture, { passive: true });
     window.addEventListener('keydown', this.onFirstGesture, { passive: true });
     window.addEventListener('beforeunload', this.onBeforeUnload);
 
@@ -152,6 +155,8 @@ class MiniCSApp {
       },
       onSelectTeam: (team) => {
         if (this.currentRoom && this.net.isConnected()) {
+          this.controls.resetTouchInputs();
+          this.ui.resetTouchInputs();
           this.net.selectTeam(team);
           this.ui.closePauseMenu();
           this.syncOverlayState();
@@ -182,6 +187,47 @@ class MiniCSApp {
           this.net.restartMatch();
         }
       },
+      onTouchModeChange: (enabled) => {
+        if (enabled && this.controls.isPointerLocked()) {
+          this.suppressAutoPauseOnUnlock = true;
+        }
+        this.controls.setTouchMode(enabled);
+        if (!enabled) {
+          this.ui.setTouchCrouchState(false);
+        }
+        this.syncOverlayState();
+      },
+      onTouchMove: (forward, right, walk) => {
+        this.controls.setTouchMove(forward, right, walk);
+      },
+      onTouchLook: (dx, dy) => {
+        this.controls.addTouchLook(dx, dy);
+      },
+      onTouchFireChange: (firing) => {
+        if (firing) this.audio.unlock();
+        this.controls.setTouchFire(firing);
+      },
+      onTouchJumpChange: (jumping) => {
+        if (jumping) this.audio.unlock();
+        this.controls.setTouchJump(jumping);
+      },
+      onTouchCrouchToggle: () => {
+        this.audio.unlock();
+        const crouched = this.controls.toggleTouchCrouch();
+        this.ui.setTouchCrouchState(crouched);
+      },
+      onTouchReload: () => {
+        this.audio.unlock();
+        this.controls.triggerTouchReload();
+      },
+      onTouchScopeToggle: () => {
+        this.audio.unlock();
+        this.controls.toggleTouchScope();
+      },
+      onSelectSlot: (slot) => {
+        this.audio.unlock();
+        this.controls.triggerTouchSlot(slot);
+      },
     });
   }
 
@@ -201,6 +247,7 @@ class MiniCSApp {
         } else {
           const shouldOpenPause =
             !this.suppressAutoPauseOnUnlock &&
+            !this.controls.isTouchMode() &&
             this.currentRoom !== null &&
             !this.ui.isLobbyVisible() &&
             !this.ui.isChatInputOpen() &&
@@ -250,6 +297,9 @@ class MiniCSApp {
       },
       onScopeChange: () => {
         this.audio.playScopeToggle();
+      },
+      onTouchCrouchChange: (crouched) => {
+        this.ui.setTouchCrouchState(crouched);
       },
     });
   }
@@ -355,17 +405,23 @@ class MiniCSApp {
 
     this.controls.resetSequence();
     this.controls.setScoped(false);
+    this.controls.resetTouchInputs();
+    this.controls.setTouchMode(this.ui.isTouchMode());
     this.controls.setGameplayActive(true);
     this.controls.setUiOverlayOpen(false);
 
     this.ui.resetMatchUI();
+    this.ui.setTouchCrouchState(false);
     this.ui.setRoomDetail(room, selfId);
     this.ui.showGame();
     this.ui.setPointerLocked(this.controls.isPointerLocked());
 
     // Push lobby-selected loadout immediately on join
     this.net.selectLoadout(this.ui.getLoadout());
-    this.ui.showToast(`已进入「${room.name}」，点击画面锁定鼠标开战`, 'success', 2800);
+    const joinHint = this.ui.isTouchMode()
+      ? `已进入「${room.name}」，横屏双指/多指触控已就绪`
+      : `已进入「${room.name}」，点击画面锁定鼠标开战`;
+    this.ui.showToast(joinHint, 'success', 2800);
   }
 
   private exitRoomToLobby(): void {
@@ -385,9 +441,12 @@ class MiniCSApp {
     this.scene.clearMatchEntities();
 
     this.controls.setScoped(false);
+    this.controls.resetTouchInputs();
     this.controls.setGameplayActive(false);
     this.controls.setUiOverlayOpen(false);
 
+    this.ui.resetTouchInputs();
+    this.ui.setTouchCrouchState(false);
     this.ui.setRoomDetail(null);
     this.ui.showLobby();
 
@@ -408,6 +467,7 @@ class MiniCSApp {
   }
 
   private tryLockPointer(): void {
+    if (this.controls.isTouchMode() || this.ui.isTouchMode()) return;
     if (!this.currentRoom || this.ui.isLobbyVisible()) return;
     if (this.ui.isPauseMenuOpen() || this.ui.isChatInputOpen()) return;
     if (this.latestMatch?.phase === 'ended') return;
@@ -459,6 +519,7 @@ class MiniCSApp {
       this.net.predictor.reset(localSnap);
       this.controls.setLookAngles(localSnap.yaw, localSnap.pitch);
       this.controls.setScoped(false);
+      this.controls.setTouchCrouch(false);
       this.recoilBloom = 0;
       if (localSnap.alive) {
         this.spawnProtectUntilMs = performance.now() + SPAWN_PROTECTION_UI_MS;
@@ -484,6 +545,10 @@ class MiniCSApp {
 
     if (!localSnap.alive) {
       this.spawnProtectUntilMs = 0;
+      if (this.prevAlive) {
+        this.controls.resetTouchInputs();
+        this.ui.resetTouchInputs();
+      }
     }
 
     this.prevAlive = localSnap.alive;
@@ -584,6 +649,8 @@ class MiniCSApp {
         }
         if (event.victimId === this.selfId) {
           this.controls.setScoped(false);
+          this.controls.resetTouchInputs();
+          this.ui.resetTouchInputs();
           this.spawnProtectUntilMs = 0;
         }
         break;
@@ -593,6 +660,7 @@ class MiniCSApp {
         if (event.playerId === this.selfId) {
           this.controls.setLookAngles(event.yaw, 0);
           this.controls.setScoped(false);
+          this.controls.setTouchCrouch(false);
           this.recoilBloom = 0;
           this.spawnProtectUntilMs = performance.now() + SPAWN_PROTECTION_UI_MS;
         }
@@ -678,6 +746,7 @@ class MiniCSApp {
     this.controls.setScoped(false);
     this.controls.releaseAllInputs();
     this.controls.exitPointerLock();
+    this.ui.resetTouchInputs();
     this.ui.showMatchEnd({
       winner: match.winner,
       winnerPlayerId: match.winnerPlayerId,
@@ -924,6 +993,7 @@ class MiniCSApp {
     const viewportEl = this.ui.getViewportElement();
     viewportEl.removeEventListener('click', this.onViewportClick);
     window.removeEventListener('pointerdown', this.onFirstGesture);
+    window.removeEventListener('touchstart', this.onFirstGesture);
     window.removeEventListener('keydown', this.onFirstGesture);
     window.removeEventListener('beforeunload', this.onBeforeUnload);
 

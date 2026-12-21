@@ -5,8 +5,10 @@ import {
   type WeaponSlot,
 } from '../shared/index';
 
-const BASE_RAD_PER_PIXEL = 0.0022;
-const SCOPE_SENS_MULT = 0.38;
+export const BASE_RAD_PER_PIXEL = 0.0022;
+/** Calibrated so a ~400px half-screen swipe on mobile landscape turns ~133 deg at sensitivity=1. */
+export const TOUCH_RAD_PER_PIXEL = 0.0058;
+export const SCOPE_SENSITIVITY_MULT = 0.38;
 const MAX_MOUSE_DELTA_PX = 350;
 const MIN_SENSITIVITY = 0.1;
 const MAX_SENSITIVITY = 5.0;
@@ -19,6 +21,7 @@ export interface ControlsCallbacks {
   onEscape?: () => void;
   onScopeChange?: (scoped: boolean) => void;
   onSlotSelected?: (slot: WeaponSlot) => void;
+  onTouchCrouchChange?: (crouched: boolean) => void;
 }
 
 function isEditableElement(el: Element | null): boolean {
@@ -44,6 +47,7 @@ export class ControlsManager {
   private gameplayActive = false;
   private uiOverlayOpen = false;
   private pointerLocked = false;
+  private touchMode = false;
 
   private yaw = 0;
   private pitch = 0;
@@ -52,8 +56,18 @@ export class ControlsManager {
   private keys = new Set<string>();
   private mouseLeftDown = false;
   private bufferedFireClick = false;
+  private bufferedTouchFire = false;
+  private bufferedTouchJump = false;
   private bufferedReload = false;
   private bufferedSwitchSlot: WeaponSlot | 0 = 0;
+
+  // Continuous / toggle touch input state
+  private touchForward = 0;
+  private touchRight = 0;
+  private touchWalk = false;
+  private touchFiring = false;
+  private touchJumping = false;
+  private touchCrouched = false;
 
   private activeSlot: WeaponSlot = 1;
   private previousSlot: WeaponSlot = 2;
@@ -101,12 +115,113 @@ export class ControlsManager {
     }
   }
 
+  /** Enable/disable mobile touch-control mode (allows gameplay sampling without Pointer Lock). */
+  setTouchMode(enabled: boolean): void {
+    if (this.touchMode === enabled) return;
+    this.touchMode = enabled;
+    if (enabled) {
+      if (this.pointerLocked) {
+        this.exitPointerLock();
+      }
+    } else {
+      this.resetTouchInputs();
+    }
+  }
+
+  isTouchMode(): boolean {
+    return this.touchMode;
+  }
+
+  /** Inject continuous analog joystick state (forward/right in [-1, 1], walk for inner ring). */
+  setTouchMove(forward: number, right: number, walk: boolean): void {
+    this.touchForward = Number.isFinite(forward) ? Math.max(-1, Math.min(1, forward)) : 0;
+    this.touchRight = Number.isFinite(right) ? Math.max(-1, Math.min(1, right)) : 0;
+    this.touchWalk = Boolean(walk);
+  }
+
+  /** Apply touch drag look delta in pixels, honoring yaw/pitch convention, sensitivity & scope zoom. */
+  addTouchLook(dx: number, dy: number): void {
+    if (!this.gameplayActive || this.uiOverlayOpen) return;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    if (dx === 0 && dy === 0) return;
+
+    const clampedDx = Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, dx));
+    const clampedDy = Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, dy));
+
+    const effectiveSens =
+      this.sensitivity * TOUCH_RAD_PER_PIXEL * (this.scoped ? SCOPE_SENSITIVITY_MULT : 1);
+    this.yaw = normalizeYaw(this.yaw - clampedDx * effectiveSens);
+    this.pitch = clampPitch(this.pitch - clampedDy * effectiveSens);
+  }
+
+  setTouchFire(firing: boolean): void {
+    if (firing && !this.touchFiring) {
+      this.bufferedTouchFire = true;
+    }
+    this.touchFiring = firing;
+  }
+
+  setTouchJump(jumping: boolean): void {
+    if (jumping && !this.touchJumping) {
+      this.bufferedTouchJump = true;
+    }
+    this.touchJumping = jumping;
+  }
+
+  toggleTouchCrouch(): boolean {
+    this.setTouchCrouch(!this.touchCrouched);
+    return this.touchCrouched;
+  }
+
+  setTouchCrouch(crouched: boolean): void {
+    const next = Boolean(crouched);
+    if (this.touchCrouched !== next) {
+      this.touchCrouched = next;
+      this.callbacks.onTouchCrouchChange?.(this.touchCrouched);
+    }
+  }
+
+  isTouchCrouched(): boolean {
+    return this.touchCrouched;
+  }
+
+  triggerTouchReload(): void {
+    if (!this.gameplayActive || this.uiOverlayOpen) return;
+    this.bufferedReload = true;
+    this.setScoped(false);
+  }
+
+  toggleTouchScope(): boolean {
+    if (!this.gameplayActive || this.uiOverlayOpen) return this.scoped;
+    if (this.currentWeaponCanScope) {
+      this.setScoped(!this.scoped);
+    }
+    return this.scoped;
+  }
+
+  triggerTouchSlot(slot: WeaponSlot): void {
+    if (!this.gameplayActive || this.uiOverlayOpen) return;
+    this.requestSlotSwitch(slot);
+  }
+
+  /** Reset all continuous and buffered touch inputs (joystick, fire, jump, crouch). */
+  resetTouchInputs(): void {
+    this.touchForward = 0;
+    this.touchRight = 0;
+    this.touchWalk = false;
+    this.touchFiring = false;
+    this.bufferedTouchFire = false;
+    this.touchJumping = false;
+    this.bufferedTouchJump = false;
+    this.setTouchCrouch(false);
+  }
+
   isPointerLocked(): boolean {
     return this.pointerLocked;
   }
 
   requestPointerLock(): void {
-    if (!this.gameplayActive || this.uiOverlayOpen) return;
+    if (this.touchMode || !this.gameplayActive || this.uiOverlayOpen) return;
     if (typeof this.targetEl.requestPointerLock !== 'function') return;
     try {
       const result = this.targetEl.requestPointerLock() as unknown as Promise<void> | undefined;
@@ -210,13 +325,14 @@ export class ControlsManager {
     this.slotChangeSeq = 0;
   }
 
-  /** Clear all currently held movement/action keys (on blur, menu open, or unlock). */
+  /** Clear all currently held movement/action keys and touch inputs (on blur, menu open, or unlock). */
   releaseAllInputs(): void {
     this.keys.clear();
     this.mouseLeftDown = false;
     this.bufferedFireClick = false;
     this.bufferedReload = false;
     this.bufferedSwitchSlot = 0;
+    this.resetTouchInputs();
     if (this.scoreboardOpen) {
       this.scoreboardOpen = false;
       this.callbacks.onScoreboardToggle?.(false);
@@ -225,12 +341,15 @@ export class ControlsManager {
 
   /**
    * Sample current inputs into a deterministic `InputPacket` for a simulation tick.
-   * Consumes buffered edge triggers (click fire, reload, slot switch) so brief presses are never lost.
+   * Supports both desktop Pointer Lock mode and mobile touch mode (without Pointer Lock).
+   * Consumes buffered edge triggers (click fire, jump tap, reload, slot switch) so brief presses are never lost.
    */
   sampleInput(dt: number): InputPacket {
     this.seq += 1;
 
-    const canControl = this.gameplayActive && this.pointerLocked && !this.uiOverlayOpen;
+    const canControlDesktop = this.gameplayActive && this.pointerLocked && !this.uiOverlayOpen;
+    const canControlTouch = this.gameplayActive && this.touchMode && !this.uiOverlayOpen;
+    const canControl = canControlDesktop || canControlTouch;
 
     let forward = 0;
     let right = 0;
@@ -242,24 +361,44 @@ export class ControlsManager {
     let switchSlot: WeaponSlot | 0 = 0;
 
     if (canControl) {
-      if (this.keys.has('KeyW')) forward += 1;
-      if (this.keys.has('KeyS')) forward -= 1;
-      if (this.keys.has('KeyD')) right += 1;
-      if (this.keys.has('KeyA')) right -= 1;
+      if (canControlDesktop) {
+        if (this.keys.has('KeyW')) forward += 1;
+        if (this.keys.has('KeyS')) forward -= 1;
+        if (this.keys.has('KeyD')) right += 1;
+        if (this.keys.has('KeyA')) right -= 1;
+        if (this.keys.has('Space')) jump = true;
+        if (
+          this.keys.has('ControlLeft') ||
+          this.keys.has('ControlRight') ||
+          this.keys.has('KeyC')
+        ) {
+          crouch = true;
+        }
+        if (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) {
+          walk = true;
+        }
+        if (this.mouseLeftDown) {
+          fire = true;
+        }
+      }
 
-      jump = this.keys.has('Space');
-      crouch =
-        this.keys.has('ControlLeft') ||
-        this.keys.has('ControlRight') ||
-        this.keys.has('KeyC');
-      walk = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      if (canControlTouch) {
+        forward = Math.max(-1, Math.min(1, forward + this.touchForward));
+        right = Math.max(-1, Math.min(1, right + this.touchRight));
+        if (this.touchJumping || this.bufferedTouchJump) jump = true;
+        if (this.touchCrouched) crouch = true;
+        if (this.touchWalk) walk = true;
+        if (this.touchFiring || this.bufferedTouchFire) fire = true;
+      }
 
-      fire = this.mouseLeftDown || this.bufferedFireClick;
+      if (this.bufferedFireClick) fire = true;
       reload = this.bufferedReload;
       switchSlot = this.bufferedSwitchSlot;
     }
 
     this.bufferedFireClick = false;
+    this.bufferedTouchFire = false;
+    this.bufferedTouchJump = false;
     this.bufferedReload = false;
     this.bufferedSwitchSlot = 0;
 
@@ -324,7 +463,7 @@ export class ControlsManager {
     const dy = Math.max(-MAX_MOUSE_DELTA_PX, Math.min(MAX_MOUSE_DELTA_PX, rawDy));
 
     const effectiveSens =
-      this.sensitivity * BASE_RAD_PER_PIXEL * (this.scoped ? SCOPE_SENS_MULT : 1);
+      this.sensitivity * BASE_RAD_PER_PIXEL * (this.scoped ? SCOPE_SENSITIVITY_MULT : 1);
     this.yaw = normalizeYaw(this.yaw - dx * effectiveSens);
     this.pitch = clampPitch(this.pitch - dy * effectiveSens);
   };

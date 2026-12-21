@@ -102,6 +102,17 @@ const CONTROLS_LEGEND: ReadonlyArray<{ key: string; desc: string }> = [
   { key: 'Esc', desc: '菜单/设置' },
 ];
 
+const TOUCH_CONTROLS_LEGEND: ReadonlyArray<{ key: string; desc: string }> = [
+  { key: '左摇杆', desc: '移动 / 内圈静步' },
+  { key: '右屏滑', desc: '视角瞄准转向' },
+  { key: '右开火', desc: '按住拖动边射边瞄' },
+  { key: '左开火', desc: '三/四指左侧开火' },
+  { key: '弧形键', desc: '开镜 / 换弹 / 跳 / 蹲' },
+  { key: '武器栏', desc: '点按 1-5 切枪投雷' },
+  { key: '顶部栏', desc: '菜单 / 战绩 / 聊天 / 全屏' },
+  { key: '横屏', desc: '推荐横屏游玩最佳手感' },
+];
+
 export function getWeaponDisplayName(id: WeaponId): string {
   return WEAPON_DISPLAY_NAMES[id] ?? WEAPONS[id]?.name ?? id;
 }
@@ -303,6 +314,8 @@ export class LobbyView {
   private readonly nicknameInput: HTMLInputElement;
   private readonly primaryGrid: HTMLDivElement;
   private readonly secondaryGrid: HTMLDivElement;
+  private readonly controlsTitleEl: HTMLDivElement;
+  private readonly controlsGridEl: HTMLDivElement;
   private readonly roomCountBadge: HTMLSpanElement;
   private readonly createDrawer: HTMLFormElement;
   private readonly createNameInput: HTMLInputElement;
@@ -467,24 +480,12 @@ export class LobbyView {
     // Controls Legend
     const controlsWrap = document.createElement('div');
     controlsWrap.className = 'controls-legend';
-    const controlsTitle = document.createElement('div');
-    controlsTitle.className = 'loadout-section-title';
-    controlsTitle.textContent = '键鼠操作速查';
-    const controlsGrid = document.createElement('div');
-    controlsGrid.className = 'controls-grid';
-
-    for (const item of CONTROLS_LEGEND) {
-      const el = document.createElement('div');
-      el.className = 'control-item';
-      const cap = document.createElement('span');
-      cap.className = 'keycap';
-      cap.textContent = item.key;
-      const desc = document.createElement('span');
-      desc.textContent = item.desc;
-      el.append(cap, desc);
-      controlsGrid.appendChild(el);
-    }
-    controlsWrap.append(controlsTitle, controlsGrid);
+    this.controlsTitleEl = document.createElement('div');
+    this.controlsTitleEl.className = 'loadout-section-title';
+    this.controlsGridEl = document.createElement('div');
+    this.controlsGridEl.className = 'controls-grid';
+    controlsWrap.append(this.controlsTitleEl, this.controlsGridEl);
+    this.renderControlsLegend(false);
 
     leftBody.append(profileRow, primarySection, secondarySection, controlsWrap);
     leftPanel.append(leftHeader, leftBody);
@@ -729,6 +730,27 @@ export class LobbyView {
     this.loadout = { ...loadout };
     saveStoredLoadout(this.loadout);
     this.renderLoadoutCards();
+  }
+
+  public setTouchMode(enabled: boolean): void {
+    this.renderControlsLegend(enabled);
+  }
+
+  private renderControlsLegend(touchMode: boolean): void {
+    this.controlsTitleEl.textContent = touchMode ? '双指 / 多指触控说明' : '键鼠操作速查';
+    this.controlsGridEl.innerHTML = '';
+    const items = touchMode ? TOUCH_CONTROLS_LEGEND : CONTROLS_LEGEND;
+    for (const item of items) {
+      const el = document.createElement('div');
+      el.className = 'control-item';
+      const cap = document.createElement('span');
+      cap.className = 'keycap';
+      cap.textContent = item.key;
+      const desc = document.createElement('span');
+      desc.textContent = item.desc;
+      el.append(cap, desc);
+      this.controlsGridEl.appendChild(el);
+    }
   }
 
   public setConnected(connected: boolean, statusText?: string): void {
