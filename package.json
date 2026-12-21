@@ -1,6 +1,7 @@
 {
   "name": "mini-cs",
   "version": "1.0.0",
+  "license": "MIT",
   "description": "LAN H5 3D CS-style multiplayer FPS (Three.js + WebSocket, Desktop KB/M & Mobile Landscape Touch, 100% offline)",
   "keywords": [
     "threejs",

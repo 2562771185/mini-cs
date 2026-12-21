@@ -156,3 +156,9 @@ mini-cs/
 ├── tsconfig.json           # TypeScript 严格配置
 └── vite.config.ts          # Vite 构建与开发代理配置
 ```
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
