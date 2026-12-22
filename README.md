@@ -103,6 +103,105 @@ npm test
 
 ---
 
+## 公网持久化部署（Oracle Cloud Free Tier / VPS）
+
+本项目内置多阶段 `Dockerfile`（基于 `node:22-alpine`，原生兼容 Oracle Cloud **ARM64 Ampere A1** 与 **AMD64 Micro**）、`docker-compose.yml`、Caddy 自动 HTTPS 反代与 `systemd` 模板，适合直接长期部署在公网 VPS 与异地好友随时开黑。
+
+> **提示**：局域网和公网裸 IP（HTTP）均可正常游玩；若绑定域名启用 **HTTPS/WSS**，还可同步解锁手机端 **陀螺仪微调瞄准（DeviceOrientationEvent）** 与 **一键复制剪贴板**（浏览器安全上下文限制）。
+
+### 1. Oracle Cloud 防火墙放行（必看避坑）
+
+在 Oracle Cloud Ubuntu 实例上部署时，必须同时放行 **控制台安全列表** 和 **实例内部 `iptables`**（Oracle 官方 Ubuntu 镜像默认自带拦截流量的 `iptables REJECT` 规则，仅配置云控制台或 UFW 仍会无法访问）：
+
+1. **云控制台（VCN → Security Lists → Ingress Rules）**：添加入站规则，放行源 CIDR `0.0.0.0/0` 的 TCP 端口：
+   - 裸 IP 启动：放行 `3000`
+   - 绑定域名 + Caddy HTTPS：放行 `80` 和 `443`
+2. **SSH 登录 VPS 放行系统 `iptables` 并持久化**：
+   ```bash
+   sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 3000 -j ACCEPT
+   sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 80 -j ACCEPT
+   sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 443 -j ACCEPT
+   sudo netfilter-persistent save
+   ```
+   > 若提示未找到 `netfilter-persistent`，可先执行 `sudo apt-get update && sudo apt-get install -y iptables-persistent` 再保存。
+
+### 2. 方案 A：Docker Compose 一键持久化部署（推荐）
+
+确保服务器已安装 Docker 与 Docker Compose 插件后：
+
+```bash
+git clone https://github.com/2562771185/mini-cs.git
+cd mini-cs
+mkdir -p data
+```
+
+> 若使用 `root` 用户创建 `data/` 目录，请先执行 `chown -R 1000:1000 data`，确保容器内非 root `node` 用户（UID `1000`）拥有战绩文件写入权限。
+
+#### 方式 1：裸公网 IP 直接启动（无需域名）
+
+```bash
+PUBLIC_URL=http://<你的VPS公网IP>:3000 docker compose up -d --build
+```
+
+启动后访问 `http://<你的VPS公网IP>:3000` 即可开战，大厅会自动置顶公网分享地址与二维码。检查健康状态：
+
+```bash
+curl http://127.0.0.1:3000/api/health
+```
+
+#### 方式 2：绑定域名 + Caddy 自动 HTTPS / WSS（推荐）
+
+先将域名的 `A` 记录解析到 VPS 公网 IP，再启用内置的 `https` profile 启动：
+
+```bash
+DOMAIN=cs.example.com PUBLIC_URL=https://cs.example.com docker compose --profile https up -d --build
+```
+
+Caddy（配置见 [`deploy/Caddyfile`](deploy/Caddyfile)）会自动申请与续期 Let's Encrypt 证书，并将 `https://cs.example.com` 与 `wss://cs.example.com/ws` 反向代理至 `mini-cs:3000`。
+
+#### 战绩持久化备份与无损更新
+
+累计战绩通过卷挂载持久化在宿主机 `./data/stats.json`，容器收到 `SIGTERM` 停止时也会同步落盘，不会丢战绩：
+
+```bash
+# 无损拉取新版本并重建容器（裸 IP 模式）
+git pull && PUBLIC_URL=http://<你的VPS公网IP>:3000 docker compose up -d --build
+
+# 如启用了 Caddy HTTPS 模式
+git pull && DOMAIN=cs.example.com PUBLIC_URL=https://cs.example.com docker compose --profile https up -d --build
+
+# 手动备份战绩数据
+cp data/stats.json "data/stats.backup.$(date +%F).json"
+```
+
+### 3. 方案 B：无 Docker 直接使用 `systemd` 常驻运行
+
+若偏好在 VPS 上直接安装 Node.js >= 20 运行，可使用 [`deploy/mini-cs.service`](deploy/mini-cs.service)：
+
+```bash
+sudo git clone https://github.com/2562771185/mini-cs.git /opt/mini-cs
+sudo chown -R ubuntu:ubuntu /opt/mini-cs
+cd /opt/mini-cs && npm ci && npm run build && mkdir -p data
+sudo cp deploy/mini-cs.service /etc/systemd/system/mini-cs.service
+sudo systemctl daemon-reload && sudo systemctl enable --now mini-cs
+sudo systemctl status mini-cs
+```
+
+### 4. 方案 C：免 VPS 一行命令临时公网联机
+
+若只需偶尔和异地好友临时开黑，在本机先执行 `npm run build && npm start` 后，任选以下一条命令即可立即获得公网 HTTPS/WSS 链接（直接发给好友或在大厅扫码加入）：
+
+- **Cloudflare Quick Tunnel**（免注册、零配置）：
+  ```bash
+  cloudflared tunnel --url http://127.0.0.1:3000
+  ```
+- **Tailscale Funnel**（适合已有 Tailscale 账号，自动提供固定 HTTPS 域名）：
+  ```bash
+  tailscale funnel 3000
+  ```
+
+---
+
 ## 操作说明
 
 ### 桌面键鼠键位表
@@ -159,7 +258,7 @@ mini-cs/
 │   ├── physics.ts          # 玩家移动/阶梯/碰撞、射线命中盒、手雷反弹与烟雾视线检测
 │   └── physics.test.ts     # 物理、4 张地图出生点/包点/购买区与武器单元测试
 ├── server/                 # Node.js HTTP/WS 权威服务器
-│   ├── index.ts            # 静态托管、/api/info、/api/stats 与 /ws 入口
+│   ├── index.ts            # 静态托管、/api/health、/api/info、/api/stats 与 /ws 入口
 │   ├── roomManager.ts      # 大厅、3 个预置示范房、观战、房主踢人与改房管理
 │   ├── gameRoom.ts         # 60Hz 爆破/TDM/FFA/军备竞赛权威模拟与 20Hz 快照广播
 │   ├── statsStore.ts       # 本地 JSON 局域网战绩持久化与排行榜聚合
@@ -172,6 +271,9 @@ mini-cs/
 │   ├── audio.ts            # 纯 Web Audio API 程序化音效引擎
 │   ├── engine/             # Three.js 纹理、4 图场景、包点地标、体积烟雾、3D C4 与枪模
 │   └── ui/                 # 大厅/离线二维码/战绩榜、FPS HUD、买枪商店、触控与布局编辑器
+├── deploy/                 # 公网部署模板（Caddyfile 自动 HTTPS 与 systemd 服务配置）
+├── Dockerfile              # 多阶段生产镜像（node:22-alpine，兼容 ARM64 / AMD64）
+├── docker-compose.yml      # 一键持久化部署编排（含可选 Caddy HTTPS profile）
 ├── docs/screenshots/       # 实机预览截图
 ├── index.html              # 前端入口页
 ├── tsconfig.json           # TypeScript 严格配置

@@ -352,6 +352,123 @@ export function saveStoredLoadout(loadout: Loadout): void {
   }
 }
 
+function normalizeShareUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    // Keep origin + optional non-root pathname without trailing slash
+    const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '';
+    return `${parsed.origin}${path}`;
+  } catch {
+    return null;
+  }
+}
+
+function stripIpv6Brackets(host: string): string {
+  const lower = host.toLowerCase();
+  if (lower.startsWith('[') && lower.endsWith(']')) {
+    return lower.slice(1, -1);
+  }
+  return lower;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = stripIpv6Brackets(hostname);
+  return (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h === '::1' ||
+    h === '0:0:0:0:0:0:0:1' ||
+    h === '0.0.0.0' ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
+  );
+}
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  const h = stripIpv6Brackets(hostname);
+  if (!h || isLoopbackHost(h) || h.endsWith('.local')) return true;
+
+  // Private IPv4 ranges: 10.0.0.0/8, 192.168.0.0/16, 172.16.0.0/12, 169.254.0.0/16
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 10) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+    return false;
+  }
+
+  // Private / link-local IPv6 (fc00::/7, fe80::/10)
+  if (h.includes(':')) {
+    if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:')) return true;
+  }
+
+  return false;
+}
+
+export function isPublicOrHttpsUrl(rawUrl: string): boolean {
+  const normalized = normalizeShareUrl(rawUrl);
+  if (!normalized) return false;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol === 'https:') return true;
+    return !isPrivateOrLocalHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    return isLoopbackHost(new URL(rawUrl).hostname);
+  } catch {
+    return rawUrl.includes('127.0.0.1') || rawUrl.includes('localhost');
+  }
+}
+
+function getBrowserOriginUrl(): string | null {
+  if (typeof window === 'undefined' || !window.location?.origin) return null;
+  return normalizeShareUrl(window.location.origin);
+}
+
+function mergeAndSortShareUrls(serverUrls: readonly string[]): string[] {
+  const browserOrigin = getBrowserOriginUrl();
+  const browserIsPublic = browserOrigin !== null && isPublicOrHttpsUrl(browserOrigin);
+
+  const seen = new Set<string>();
+  const publicList: string[] = [];
+  const lanList: string[] = [];
+  const loopbackList: string[] = [];
+
+  const pushUnique = (raw: string): void => {
+    const u = normalizeShareUrl(raw);
+    if (!u || seen.has(u)) return;
+    seen.add(u);
+    if (isPublicOrHttpsUrl(u)) {
+      publicList.push(u);
+    } else if (isLoopbackUrl(u)) {
+      loopbackList.push(u);
+    } else {
+      lanList.push(u);
+    }
+  };
+
+  if (browserIsPublic && browserOrigin) {
+    pushUnique(browserOrigin);
+  }
+  for (const raw of serverUrls) {
+    pushUnique(raw);
+  }
+
+  const merged = [...publicList, ...lanList, ...loopbackList];
+  if (merged.length > 0) return merged;
+  return [browserOrigin ?? 'http://127.0.0.1:3000'];
+}
+
 export class LobbyView {
   private readonly root: HTMLDivElement;
   private readonly callbacks: LobbyCallbacks;
@@ -361,22 +478,27 @@ export class LobbyView {
   private rooms: RoomSummary[] = [];
   private urls: string[] = [];
   private activeUrl = '';
+  private userSelectedUrl = false;
   private connected = false;
   private copyResetTimer: number | null = null;
   private qrCopyResetTimer: number | null = null;
 
-  // Header & LAN QR refs
+  // Header & LAN/Public QR refs
+  private readonly lanLabelEl: HTMLSpanElement;
   private readonly lanUrlWrap: HTMLDivElement;
   private readonly lanStatsEl: HTMLSpanElement;
   private readonly copyBtn: HTMLButtonElement;
+  private readonly qrThumbBtn: HTMLButtonElement;
   private readonly qrThumbCanvas: HTMLCanvasElement;
   private readonly connPill: HTMLDivElement;
   private readonly connTextEl: HTMLSpanElement;
 
   // QR Modal refs
   private readonly qrModalEl: HTMLDivElement;
+  private readonly qrTitleEl: HTMLHeadingElement;
   private readonly qrLargeCanvas: HTMLCanvasElement;
   private readonly qrModalUrlEl: HTMLDivElement;
+  private readonly qrHintEl: HTMLDivElement;
   private readonly qrModalCopyBtn: HTMLButtonElement;
 
   // Stats Modal refs
@@ -410,12 +532,9 @@ export class LobbyView {
     this.callbacks = callbacks;
     this.nickname = loadStoredNickname();
     this.loadout = initialLoadout ? { ...initialLoadout } : loadStoredLoadout();
-    const fallbackOrigin =
-      typeof window !== 'undefined' && window.location?.origin
-        ? window.location.origin
-        : 'http://127.0.0.1:3000';
-    this.urls = [fallbackOrigin];
-    this.activeUrl = fallbackOrigin;
+    const initialUrls = mergeAndSortShareUrls([]);
+    this.urls = initialUrls;
+    this.activeUrl = initialUrls[0];
 
     this.root = document.createElement('div');
     this.root.className = 'lobby-layer';
@@ -442,13 +561,13 @@ export class LobbyView {
     brandText.append(title, sub);
     brand.append(logo, brandText);
 
-    // LAN URL + Offline QR Code Bar
+    // LAN / Public URL + Offline QR Code Bar
     const lanBar = document.createElement('div');
     lanBar.className = 'lan-bar';
 
-    const lanLabel = document.createElement('span');
-    lanLabel.className = 'lan-bar-label';
-    lanLabel.textContent = '局域网联机';
+    this.lanLabelEl = document.createElement('span');
+    this.lanLabelEl.className = 'lan-bar-label';
+    this.lanLabelEl.textContent = '局域网联机地址';
 
     this.lanUrlWrap = document.createElement('div');
 
@@ -461,22 +580,28 @@ export class LobbyView {
       void this.handleCopyUrl();
     });
 
-    const qrThumbBtn = document.createElement('button');
-    qrThumbBtn.type = 'button';
-    qrThumbBtn.className = 'lan-qr-thumb-btn';
-    qrThumbBtn.dataset.testid = 'lan-qr-btn';
-    qrThumbBtn.title = '点击放大扫码联机';
-    qrThumbBtn.setAttribute('aria-label', '放大局域网二维码');
+    this.qrThumbBtn = document.createElement('button');
+    this.qrThumbBtn.type = 'button';
+    this.qrThumbBtn.className = 'lan-qr-thumb-btn';
+    this.qrThumbBtn.dataset.testid = 'lan-qr-btn';
+    this.qrThumbBtn.title = '点击放大扫码联机';
+    this.qrThumbBtn.setAttribute('aria-label', '放大局域网二维码');
     this.qrThumbCanvas = document.createElement('canvas');
     this.qrThumbCanvas.className = 'lan-qr-thumb-canvas';
-    qrThumbBtn.appendChild(this.qrThumbCanvas);
-    qrThumbBtn.addEventListener('click', () => this.openQrModal());
+    this.qrThumbBtn.appendChild(this.qrThumbCanvas);
+    this.qrThumbBtn.addEventListener('click', () => this.openQrModal());
 
     this.lanStatsEl = document.createElement('span');
     this.lanStatsEl.className = 'lan-stats tabular';
     this.lanStatsEl.textContent = '房间 0 · 在线 0';
 
-    lanBar.append(lanLabel, this.lanUrlWrap, this.copyBtn, qrThumbBtn, this.lanStatsEl);
+    lanBar.append(
+      this.lanLabelEl,
+      this.lanUrlWrap,
+      this.copyBtn,
+      this.qrThumbBtn,
+      this.lanStatsEl,
+    );
 
     // Header Right: Stats Button + Connection Pill
     const headerRight = document.createElement('div');
@@ -834,16 +959,16 @@ export class LobbyView {
     qrCard.className = 'lobby-modal-card qr-modal-card';
     const qrHead = document.createElement('div');
     qrHead.className = 'panel-header';
-    const qrTitle = document.createElement('h3');
-    qrTitle.className = 'panel-title';
-    qrTitle.textContent = '手机扫码直连局域网';
+    this.qrTitleEl = document.createElement('h3');
+    this.qrTitleEl.className = 'panel-title';
+    this.qrTitleEl.textContent = '手机扫码直连局域网';
     const qrCloseBtn = document.createElement('button');
     qrCloseBtn.type = 'button';
     qrCloseBtn.className = 'mc-btn mc-btn-sm';
     qrCloseBtn.dataset.testid = 'qr-modal-close';
     qrCloseBtn.textContent = '关闭';
     qrCloseBtn.addEventListener('click', () => this.closeQrModal());
-    qrHead.append(qrTitle, qrCloseBtn);
+    qrHead.append(this.qrTitleEl, qrCloseBtn);
 
     const qrBody = document.createElement('div');
     qrBody.className = 'qr-modal-body';
@@ -857,9 +982,9 @@ export class LobbyView {
     this.qrModalUrlEl = document.createElement('div');
     this.qrModalUrlEl.className = 'qr-modal-url';
 
-    const qrHint = document.createElement('div');
-    qrHint.className = 'qr-modal-hint';
-    qrHint.textContent = '同一 Wi-Fi / 局域网下打开手机相机扫码即可直连，100% 离线无需外网。';
+    this.qrHintEl = document.createElement('div');
+    this.qrHintEl.className = 'qr-modal-hint';
+    this.qrHintEl.textContent = '同一 Wi-Fi / 局域网下打开手机相机扫码即可直连，100% 离线无需外网。';
 
     this.qrModalCopyBtn = document.createElement('button');
     this.qrModalCopyBtn.type = 'button';
@@ -869,7 +994,7 @@ export class LobbyView {
       void this.handleCopyQrModalUrl();
     });
 
-    qrBody.append(qrFrame, this.qrModalUrlEl, qrHint, this.qrModalCopyBtn);
+    qrBody.append(qrFrame, this.qrModalUrlEl, this.qrHintEl, this.qrModalCopyBtn);
     qrCard.append(qrHead, qrBody);
     this.qrModalEl.appendChild(qrCard);
 
@@ -1000,16 +1125,16 @@ export class LobbyView {
 
   public updateServerInfo(info: ServerInfoResponse): void {
     const rawUrls = Array.isArray(info.urls) && info.urls.length > 0 ? info.urls : [];
-    if (rawUrls.length > 0) {
-      const sorted = [...rawUrls].sort((a, b) => {
-        const aLocal = a.includes('127.0.0.1') || a.includes('localhost') ? 1 : 0;
-        const bLocal = b.includes('127.0.0.1') || b.includes('localhost') ? 1 : 0;
-        return aLocal - bLocal;
-      });
-      this.urls = sorted;
-      if (!this.urls.includes(this.activeUrl)) {
-        this.activeUrl = this.urls[0];
-      }
+    const merged = mergeAndSortShareUrls(rawUrls);
+    const prevActive = this.activeUrl;
+    const urlsChanged =
+      merged.length !== this.urls.length || merged.some((u, idx) => u !== this.urls[idx]);
+    this.urls = merged;
+    if (!this.userSelectedUrl || !this.urls.includes(this.activeUrl)) {
+      this.activeUrl = this.urls[0];
+      this.userSelectedUrl = false;
+    }
+    if (urlsChanged || this.activeUrl !== prevActive) {
       this.renderLanUrlControl();
     }
     this.lanStatsEl.textContent = `房间 ${info.roomCount} · 在线 ${info.playerCount}`;
@@ -1229,6 +1354,19 @@ export class LobbyView {
     }, 2000);
   }
 
+  private syncShareModeLabels(): void {
+    const isPublicMode = isPublicOrHttpsUrl(this.activeUrl);
+    this.lanLabelEl.textContent = isPublicMode ? '公网联机地址' : '局域网联机地址';
+    this.qrThumbBtn.setAttribute(
+      'aria-label',
+      isPublicMode ? '放大公网联机二维码' : '放大局域网二维码',
+    );
+    this.qrTitleEl.textContent = isPublicMode ? '手机扫码直连公网对战' : '手机扫码直连局域网';
+    this.qrHintEl.textContent = isPublicMode
+      ? '打开手机相机扫码即可直连公网服务器加入对战，二维码 100% 本地离线生成。'
+      : '同一 Wi-Fi / 局域网下打开手机相机扫码即可直连，100% 离线无需外网。';
+  }
+
   private renderLanUrlControl(): void {
     this.lanUrlWrap.innerHTML = '';
     if (this.urls.length <= 1) {
@@ -1251,10 +1389,13 @@ export class LobbyView {
       }
       select.addEventListener('change', () => {
         this.activeUrl = select.value;
+        this.userSelectedUrl = true;
+        this.syncShareModeLabels();
         this.renderQrCanvases();
       });
       this.lanUrlWrap.appendChild(select);
     }
+    this.syncShareModeLabels();
     this.renderQrCanvases();
   }
 

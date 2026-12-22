@@ -27,7 +27,7 @@ import {
   calculateDamageWithArmor,
 } from '../shared/weapons';
 import { createGameServer } from './index';
-import type { CreateGameServerOptions, GameServerInstance } from './index';
+import type { CreateGameServerOptions, GameServerInstance, HealthResponse } from './index';
 
 interface TestClient {
   ws: WebSocket;
@@ -98,6 +98,7 @@ describe('Mini-CS LAN Server Integration (v2)', () => {
     const server = await createGameServer(0, {
       silent: true,
       statsPath: ':memory:',
+      publicUrl: '',
       ...options,
     });
     servers.push(server);
@@ -1573,5 +1574,192 @@ describe('Mini-CS LAN Server Integration (v2)', () => {
     );
     expect(c2Snaps).toHaveLength(1);
     expect(c2Snaps[0].serverTime).toBe(snaps[0].serverTime);
+  });
+
+  it('serves /api/health with valid status fields and live room/player counts', async () => {
+    const server = await startServer();
+
+    const healthRes = await fetch(`http://127.0.0.1:${server.port}/api/health`);
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get('content-type')).toContain('application/json');
+    expect(healthRes.headers.get('cache-control')).toBe('no-store');
+    expect(healthRes.headers.get('access-control-allow-origin')).toBe('*');
+
+    const health = (await healthRes.json()) as HealthResponse;
+    expect(health.ok).toBe(true);
+    expect(health.status).toBe('ok');
+    expect(typeof health.uptimeSec).toBe('number');
+    expect(health.uptimeSec).toBeGreaterThanOrEqual(0);
+    expect(health.roomCount).toBe(3);
+    expect(health.playerCount).toBe(0);
+    expect(typeof health.timestamp).toBe('number');
+    expect(health.timestamp).toBeGreaterThan(0);
+
+    // Connected client increments playerCount on /api/health
+    const c1 = await connectClient(server.port);
+    const healthWithClient = (await (
+      await fetch(`http://127.0.0.1:${server.port}/api/health`)
+    ).json()) as HealthResponse;
+    expect(healthWithClient.playerCount).toBe(1);
+    await c1.close();
+
+    // HEAD is supported and POST is rejected with 405
+    const headRes = await fetch(`http://127.0.0.1:${server.port}/api/health`, { method: 'HEAD' });
+    expect(headRes.status).toBe(200);
+    expect(await headRes.text()).toBe('');
+
+    const postRes = await fetch(`http://127.0.0.1:${server.port}/api/health`, { method: 'POST' });
+    expect(postRes.status).toBe(405);
+  });
+
+  it('prioritizes and deduplicates PUBLIC_URL and reverse-proxy X-Forwarded-* URLs in /api/info while preserving LAN priority', async () => {
+    // 1. Configured publicUrl is trimmed, trailing slash stripped, and placed first
+    const publicServer = await startServer({ publicUrl: '  https://cs.example.com///  ' });
+    expect(publicServer.publicUrl).toBe('https://cs.example.com');
+
+    const baseInfo = (await (
+      await fetch(`http://127.0.0.1:${publicServer.port}/api/info`)
+    ).json()) as ServerInfoResponse;
+    expect(baseInfo.urls[0]).toBe('https://cs.example.com');
+    expect(new Set(baseInfo.urls).size).toBe(baseInfo.urls.length);
+
+    // Matching X-Forwarded-* headers deduplicate cleanly with configured publicUrl
+    const sameForwardedInfo = (await (
+      await fetch(`http://127.0.0.1:${publicServer.port}/api/info`, {
+        headers: {
+          'X-Forwarded-Proto': 'https',
+          'X-Forwarded-Host': 'cs.example.com:443',
+        },
+      })
+    ).json()) as ServerInfoResponse;
+    expect(sameForwardedInfo.urls[0]).toBe('https://cs.example.com');
+    expect(sameForwardedInfo.urls.filter((u) => u === 'https://cs.example.com')).toHaveLength(1);
+
+    // Distinct public X-Forwarded-* host takes top spot while retaining PUBLIC_URL & LAN URLs deduplicated
+    const proxyInfo = (await (
+      await fetch(`http://127.0.0.1:${publicServer.port}/api/info`, {
+        headers: {
+          'X-Forwarded-Proto': 'https, http',
+          'X-Forwarded-Host': 'play.example.com, 127.0.0.1:3000',
+        },
+      })
+    ).json()) as ServerInfoResponse;
+    expect(proxyInfo.urls[0]).toBe('https://play.example.com');
+    expect(proxyInfo.urls[1]).toBe('https://cs.example.com');
+    expect(new Set(proxyInfo.urls).size).toBe(proxyInfo.urls.length);
+
+    // 2. Invalid publicUrl is safely ignored and plain 127.0.0.1 preserves LAN IPv4 priority
+    const lanServer = await startServer({ publicUrl: 'ftp://invalid.example.com' });
+    expect(lanServer.publicUrl).toBeNull();
+
+    const plainLocalInfo = (await (
+      await fetch(`http://127.0.0.1:${lanServer.port}/api/info`)
+    ).json()) as ServerInfoResponse;
+    const expectedLanUrls =
+      plainLocalInfo.addresses.length > 0
+        ? plainLocalInfo.addresses.map((ip) => `http://${ip}:${lanServer.port}`)
+        : [`http://127.0.0.1:${lanServer.port}`];
+    expect(plainLocalInfo.urls).toEqual(expectedLanUrls);
+
+    // Private/local X-Forwarded-Host over HTTP does NOT override LAN ordering
+    for (const privateHost of [
+      'localhost:3000',
+      '127.0.0.1:3000',
+      '10.0.0.8:3000',
+      '192.168.1.88:3000',
+      '172.20.0.4:3000',
+      '[::1]:3000',
+      'mini-cs:3000',
+    ]) {
+      const privateInfo = (await (
+        await fetch(`http://127.0.0.1:${lanServer.port}/api/info`, {
+          headers: {
+            'X-Forwarded-Proto': 'http',
+            'X-Forwarded-Host': privateHost,
+          },
+        })
+      ).json()) as ServerInfoResponse;
+      expect(privateInfo.urls).toEqual(expectedLanUrls);
+    }
+
+    // Reverse proxy HTTPS without PUBLIC_URL puts https://play.example.com first
+    const httpsProxyInfo = (await (
+      await fetch(`http://127.0.0.1:${lanServer.port}/api/info`, {
+        headers: {
+          'X-Forwarded-Proto': 'https',
+          'X-Forwarded-Host': 'play.example.com',
+        },
+      })
+    ).json()) as ServerInfoResponse;
+    expect(httpsProxyInfo.urls[0]).toBe('https://play.example.com');
+    expect(httpsProxyInfo.urls.slice(1)).toEqual(
+      plainLocalInfo.addresses.map((ip) => `http://${ip}:${lanServer.port}`),
+    );
+
+    // Direct public IPv4 (e.g. Oracle Cloud bare VPS IP) over HTTP is placed first
+    const barePublicIpInfo = (await (
+      await fetch(`http://127.0.0.1:${lanServer.port}/api/info`, {
+        headers: {
+          'X-Forwarded-Host': '203.0.113.42:3000',
+        },
+      })
+    ).json()) as ServerInfoResponse;
+    expect(barePublicIpInfo.urls[0]).toBe('http://203.0.113.42:3000');
+
+    // 3. Environment variable PUBLIC_URL is picked up when options.publicUrl is omitted
+    const prevPublicUrl = process.env.PUBLIC_URL;
+    process.env.PUBLIC_URL = 'https://env.example.com/';
+    try {
+      const envServer = await createGameServer(0, { silent: true, statsPath: ':memory:' });
+      servers.push(envServer);
+      expect(envServer.publicUrl).toBe('https://env.example.com');
+      const envInfo = (await (
+        await fetch(`http://127.0.0.1:${envServer.port}/api/info`)
+      ).json()) as ServerInfoResponse;
+      expect(envInfo.urls[0]).toBe('https://env.example.com');
+    } finally {
+      if (prevPublicUrl === undefined) {
+        delete process.env.PUBLIC_URL;
+      } else {
+        process.env.PUBLIC_URL = prevPublicUrl;
+      }
+    }
+  });
+
+  it('reads STATS_PATH from environment and flushes stats atomically on close', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mini-cs-env-stats-'));
+    tempDirs.push(tmpDir);
+    const statsFile = path.join(tmpDir, 'nested', 'stats.json');
+
+    const prevStatsPath = process.env.STATS_PATH;
+    process.env.STATS_PATH = statsFile;
+    let envServer: GameServerInstance | null = null;
+    try {
+      envServer = await createGameServer(0, { silent: true, publicUrl: '' });
+      expect(envServer.statsStore.filePath).toBe(path.resolve(statsFile));
+
+      envServer.statsStore.recordKill('OracleAce', 'TargetBot', true);
+      await envServer.close();
+      envServer = null;
+
+      expect(fs.existsSync(statsFile)).toBe(true);
+      const saved = JSON.parse(fs.readFileSync(statsFile, 'utf8')) as {
+        players: Array<{ name: string; kills: number; headshots: number }>;
+      };
+      expect(saved.players.find((p) => p.name === 'OracleAce')).toMatchObject({
+        name: 'OracleAce',
+        kills: 1,
+        headshots: 1,
+      });
+    } finally {
+      if (envServer) {
+        await envServer.close();
+      }
+      if (prevStatsPath === undefined) {
+        delete process.env.STATS_PATH;
+      } else {
+        process.env.STATS_PATH = prevStatsPath;
+      }
+    }
   });
 });

@@ -44,8 +44,18 @@ export interface CreateGameServerOptions {
   host?: string;
   distDir?: string;
   statsPath?: string;
+  publicUrl?: string;
   roomManagerOptions?: RoomManagerOptions;
   silent?: boolean;
+}
+
+export interface HealthResponse {
+  ok: true;
+  status: 'ok';
+  uptimeSec: number;
+  roomCount: number;
+  playerCount: number;
+  timestamp: number;
 }
 
 export interface GameServerInstance {
@@ -56,7 +66,14 @@ export interface GameServerInstance {
   port: number;
   addresses: string[];
   urls: string[];
+  publicUrl: string | null;
   close(): Promise<void>;
+}
+
+function isIpv4Address(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255);
 }
 
 function isPrivateLanIp(ip: string): boolean {
@@ -66,6 +83,116 @@ function isPrivateLanIp(ip: string): boolean {
     return second >= 16 && second <= 31;
   }
   return false;
+}
+
+function isLocalOrPrivateHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!normalized) return true;
+  if (
+    normalized === 'localhost' ||
+    normalized.endsWith('.localhost') ||
+    normalized.endsWith('.local') ||
+    normalized === '::1' ||
+    normalized === '::' ||
+    normalized === '0.0.0.0'
+  ) {
+    return true;
+  }
+
+  if (isIpv4Address(normalized)) {
+    return (
+      normalized.startsWith('127.') ||
+      normalized.startsWith('169.254.') ||
+      isPrivateLanIp(normalized)
+    );
+  }
+
+  // IPv6 unique-local (fc00::/7) and link-local (fe80::/10)
+  if (/^(fc|fd)[0-9a-f]{0,2}:/i.test(normalized) || /^fe[89ab][0-9a-f]:/i.test(normalized)) {
+    return true;
+  }
+
+  // Single-label intranet/container hostnames (e.g. "mini-cs") are not public domains
+  if (!normalized.includes('.') && !normalized.includes(':')) {
+    return true;
+  }
+
+  return false;
+}
+
+function firstHeaderValue(value: string | string[] | undefined): string | null {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== 'string') return null;
+  const first = raw.split(',')[0]?.trim();
+  return first ? first : null;
+}
+
+export function normalizePublicUrl(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    !parsed.hostname ||
+    parsed.username !== '' ||
+    parsed.password !== ''
+  ) {
+    return null;
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${cleanPath}`;
+}
+
+function extractPublicRequestUrl(req: http.IncomingMessage): string | null {
+  const rawProtoHeader = firstHeaderValue(req.headers['x-forwarded-proto']);
+  const rawProto = rawProtoHeader ? rawProtoHeader.toLowerCase() : null;
+  let proto: 'http' | 'https';
+  if (rawProto === 'https' || rawProto === 'http') {
+    proto = rawProto;
+  } else if (rawProto !== null) {
+    return null;
+  } else {
+    proto = (req.socket as { encrypted?: boolean }).encrypted ? 'https' : 'http';
+  }
+
+  const rawHost =
+    firstHeaderValue(req.headers['x-forwarded-host']) ?? firstHeaderValue(req.headers.host);
+  if (!rawHost || /[\s/\\@#?]/.test(rawHost)) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(`${proto}://${rawHost}`);
+  } catch {
+    return null;
+  }
+
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    !parsed.hostname ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.pathname !== '/' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    return null;
+  }
+
+  if (proto === 'https' || !isLocalOrPrivateHostname(parsed.hostname)) {
+    return parsed.origin;
+  }
+  return null;
 }
 
 export function getLanAddresses(): string[] {
@@ -287,19 +414,44 @@ export async function createGameServer(
   const host = options?.host ?? '0.0.0.0';
   const distDir = path.resolve(options?.distDir ?? DEFAULT_DIST_DIR);
 
-  const statsStore = new StatsStore(options?.statsPath);
+  const rawStatsPath =
+    options?.statsPath !== undefined ? options.statsPath : process.env.STATS_PATH;
+  const trimmedStatsPath = rawStatsPath?.trim();
+  const resolvedStatsPath =
+    trimmedStatsPath && trimmedStatsPath.length > 0 ? trimmedStatsPath : undefined;
+
+  const configuredPublicUrl = normalizePublicUrl(
+    options?.publicUrl !== undefined ? options.publicUrl : process.env.PUBLIC_URL,
+  );
+  const startedAtMs = Date.now();
+
+  const statsStore = new StatsStore(resolvedStatsPath);
   const roomManager = new RoomManager({
     ...options?.roomManagerOptions,
     statsStore,
   });
   let activePort = listenPort;
 
-  const getServerInfo = (): ServerInfoResponse => {
+  const getServerInfo = (req?: http.IncomingMessage): ServerInfoResponse => {
     const addresses = getLanAddresses();
-    const urls =
-      addresses.length > 0
-        ? addresses.map((ip) => `http://${ip}:${activePort}`)
-        : [`http://127.0.0.1:${activePort}`];
+    const requestPublicUrl = req ? extractPublicRequestUrl(req) : null;
+    const urls: string[] = [];
+    const seen = new Set<string>();
+    const addUrl = (url: string | null) => {
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      urls.push(url);
+    };
+
+    addUrl(requestPublicUrl);
+    addUrl(configuredPublicUrl);
+    for (const ip of addresses) {
+      addUrl(`http://${ip}:${activePort}`);
+    }
+    if (urls.length === 0) {
+      addUrl(`http://127.0.0.1:${activePort}`);
+    }
+
     const { roomCount, playerCount } = roomManager.getStats();
     return {
       port: activePort,
@@ -324,13 +476,39 @@ export async function createGameServer(
       return;
     }
 
+    if (pathname === '/api/health') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+      }
+      const { roomCount, playerCount } = roomManager.getStats();
+      const now = Date.now();
+      const healthBody: HealthResponse = {
+        ok: true,
+        status: 'ok',
+        uptimeSec: Math.max(0, Math.floor((now - startedAtMs) / 1000)),
+        roomCount,
+        playerCount,
+        timestamp: now,
+      };
+      const payload = JSON.stringify(healthBody);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(method === 'HEAD' ? undefined : payload);
+      return;
+    }
+
     if (pathname === '/api/info') {
       if (method !== 'GET' && method !== 'HEAD') {
         res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: 'Method Not Allowed' }));
         return;
       }
-      const payload = JSON.stringify(getServerInfo());
+      const payload = JSON.stringify(getServerInfo(req));
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -538,49 +716,54 @@ export async function createGameServer(
   if (!options?.silent) {
     console.log('');
     console.log('===============================================');
-    console.log('  Mini-CS LAN Server is running!');
+    console.log('  Mini-CS Server is running!');
     console.log(`  Local:   http://127.0.0.1:${activePort}`);
+    if (configuredPublicUrl) {
+      console.log(`  Public:  ${configuredPublicUrl}`);
+    }
     for (const url of info.urls) {
-      if (!url.includes('127.0.0.1')) {
+      if (!url.includes('127.0.0.1') && url !== configuredPublicUrl) {
         console.log(`  LAN URL: ${url}`);
       }
     }
+    console.log(`  Health:  http://127.0.0.1:${activePort}/api/health`);
     console.log(`  API:     http://127.0.0.1:${activePort}/api/info`);
-    console.log(`  Stats:   http://127.0.0.1:${activePort}/api/stats`);
+    console.log(`  Stats:   http://127.0.0.1:${activePort}/api/stats (${statsStore.filePath})`);
     console.log(`  WS:      ws://127.0.0.1:${activePort}/ws`);
     console.log('===============================================');
     console.log('');
   }
 
-  let closed = false;
+  let closePromise: Promise<void> | null = null;
   const close = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      roomManager.shutdown();
+      await statsStore.close();
 
-    roomManager.shutdown();
-    await statsStore.close();
-
-    for (const timer of pingTimers) {
-      clearInterval(timer);
-    }
-    pingTimers.clear();
-
-    for (const client of wss.clients) {
-      try {
-        client.terminate();
-      } catch {
-        // Ignore termination errors
+      for (const timer of pingTimers) {
+        clearInterval(timer);
       }
-    }
+      pingTimers.clear();
 
-    await new Promise<void>((resolve) => {
-      wss.close(() => resolve());
-    });
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // Ignore termination errors
+        }
+      }
 
-    httpServer.closeAllConnections?.();
-    await new Promise<void>((resolve) => {
-      httpServer.close(() => resolve());
-    });
+      await new Promise<void>((resolve) => {
+        wss.close(() => resolve());
+      });
+
+      httpServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+      });
+    })();
+    return closePromise;
   };
 
   return {
@@ -591,6 +774,7 @@ export async function createGameServer(
     port: activePort,
     addresses: info.addresses,
     urls: info.urls,
+    publicUrl: configuredPublicUrl,
     close,
   };
 }
@@ -603,11 +787,22 @@ const isDirectEntrypoint =
 if (isDirectEntrypoint) {
   createGameServer()
     .then((server) => {
-      const handleSignal = () => {
-        void server.close().finally(() => process.exit(0));
+      let shuttingDown = false;
+      const handleSignal = (signal: NodeJS.Signals) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`[server] Received ${signal}, flushing stats and shutting down...`);
+        void server
+          .close()
+          .catch((err) => {
+            console.error('[server] Error during shutdown:', err);
+          })
+          .finally(() => {
+            process.exit(0);
+          });
       };
-      process.once('SIGINT', handleSignal);
-      process.once('SIGTERM', handleSignal);
+      process.on('SIGINT', handleSignal);
+      process.on('SIGTERM', handleSignal);
     })
     .catch((err) => {
       console.error('[server] Failed to start:', err);

@@ -1,0 +1,25 @@
+[Unit]
+Description=Mini-CS 3D Multiplayer FPS Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/mini-cs
+Environment=NODE_ENV=production
+Environment=PORT=3000
+Environment=STATS_PATH=/opt/mini-cs/data/stats.json
+# 若通过反向代理绑定了公网域名，请取消下方注释并替换为实际地址：
+# Environment=PUBLIC_URL=https://cs.example.com
+ExecStart=/usr/bin/npm start
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
