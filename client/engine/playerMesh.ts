@@ -558,9 +558,9 @@ export class RemotePlayerMesh {
   }
 
   triggerMuzzleFlash(weaponId: WeaponId): void {
-    if (weaponId === 'knife' || weaponId === 'he' || weaponId === 'flash') return;
+    if (weaponId === 'knife' || weaponId === 'he' || weaponId === 'flash' || weaponId === 'smoke' || weaponId === 'molotov' || weaponId === 'incendiary' || weaponId === 'decoy') return;
     this.ensureWeapon(weaponId);
-    const suppressed = weaponId === 'm4a1' || weaponId === 'usp';
+    const suppressed = weaponId === 'm4a1' || weaponId === 'usp' || weaponId === 'mp5sd';
     this.muzzleFlashTimer = suppressed ? 0.035 : 0.06;
     this.muzzleFlashGroup.scale.setScalar(suppressed ? 0.45 : weaponId === 'awp' ? 1.45 : 1.0);
     this.muzzleFlashGroup.rotation.z = Math.random() * Math.PI * 2;

@@ -1,8 +1,10 @@
 import * as THREE from 'three';
+import type { GrenadeWeaponId, WeaponId } from '../../shared/weapons';
 import type { MapDef, Vec3 } from '../../shared/maps';
 import { clampPitch, EYE_CROUCH_HEIGHT, EYE_HEIGHT } from '../../shared/physics';
 import type { GameMode, GrenadeSnapshot, Team } from '../../shared/protocol';
-import { DEFAULT_FOV, type WeaponId } from '../../shared/weapons';
+import { DEFAULT_FOV } from '../../shared/weapons';
+import { VISUAL_CONFIG } from '../../shared/config';
 import { EffectsManager } from './effects';
 import { buildMap, type BuiltMap } from './mapBuilder';
 import { RemotePlayerMesh, type InterpolatedPlayerRenderState } from './playerMesh';
@@ -147,6 +149,15 @@ export class SceneManager {
     this.scene.fog = built.fog;
     this.scene.background = built.backgroundColor;
 
+    // Tactical map: fixed manual exposure + subtle contrast grade, no auto exposure / blur / DOF / CA
+    if (map.id === 'dust2_bomb') {
+      this.renderer.toneMappingExposure = VISUAL_CONFIG.exposure;
+      this.renderer.domElement.style.filter = VISUAL_CONFIG.cssFilter;
+    } else {
+      this.renderer.toneMappingExposure = 1.12;
+      this.renderer.domElement.style.filter = '';
+    }
+
     this.viewmodel.syncMapLighting(map.sunColor, map.ambientColor);
   }
 
@@ -217,9 +228,10 @@ export class SceneManager {
     reloadProgress: number,
     alive: boolean,
     dt: number,
+    knifeSkin?: string,
   ): void {
     if (this.disposed) return;
-    this.viewmodel.update(weaponId, team, speed, grounded, scoped, reloading, reloadProgress, alive, dt);
+    this.viewmodel.update(weaponId, team, speed, grounded, scoped, reloading, reloadProgress, alive, dt, knifeSkin);
   }
 
   /** Trigger local viewmodel recoil kickback, muzzle flash, knife slash, or grenade throw animation. */
@@ -302,7 +314,7 @@ export class SceneManager {
   }
 
   /** Spawn HE fireball/shockwave/debris explosion or Flashbang crisp burst VFX. */
-  spawnExplosion(pos: Vec3, kind: 'he' | 'flash'): void {
+  spawnExplosion(pos: Vec3, kind: GrenadeWeaponId): void {
     if (this.disposed) return;
     this.effects.spawnExplosion(pos, kind);
   }

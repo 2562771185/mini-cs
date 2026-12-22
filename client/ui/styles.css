@@ -137,6 +137,10 @@ button {
   z-index: 10;
   pointer-events: none;
   overflow: hidden;
+  zoom: var(--hud-scale, 1);
+  opacity: var(--hud-opacity, 1);
+  width: calc(100% / var(--hud-scale, 1));
+  height: calc(100% / var(--hud-scale, 1));
 }
 
 .pointer-lock-banner {
@@ -688,10 +692,16 @@ button {
 
 .weapon-grid-3 {
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .weapon-grid-2 {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .weapon-card {
@@ -993,45 +1003,45 @@ button {
 
 .xhair-bar {
   position: absolute;
-  background: #42ff95;
+  background: var(--xhair-color, #42ff95);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.88);
 }
 
 .xhair-top {
-  width: 2px;
-  height: 9px;
-  left: -1px;
+  width: var(--xhair-thickness, 2px);
+  height: var(--xhair-size, 9px);
+  left: calc(var(--xhair-thickness, 2px) / -2);
   bottom: var(--xhair-gap, 6px);
 }
 
 .xhair-bottom {
-  width: 2px;
-  height: 9px;
-  left: -1px;
+  width: var(--xhair-thickness, 2px);
+  height: var(--xhair-size, 9px);
+  left: calc(var(--xhair-thickness, 2px) / -2);
   top: var(--xhair-gap, 6px);
 }
 
 .xhair-left {
-  height: 2px;
-  width: 9px;
-  top: -1px;
+  height: var(--xhair-thickness, 2px);
+  width: var(--xhair-size, 9px);
+  top: calc(var(--xhair-thickness, 2px) / -2);
   right: var(--xhair-gap, 6px);
 }
 
 .xhair-right {
-  height: 2px;
-  width: 9px;
-  top: -1px;
+  height: var(--xhair-thickness, 2px);
+  width: var(--xhair-size, 9px);
+  top: calc(var(--xhair-thickness, 2px) / -2);
   left: var(--xhair-gap, 6px);
 }
 
 .xhair-dot {
   position: absolute;
-  width: 2px;
-  height: 2px;
-  left: -1px;
-  top: -1px;
-  background: #42ff95;
+  width: var(--xhair-thickness, 2px);
+  height: var(--xhair-thickness, 2px);
+  left: calc(var(--xhair-thickness, 2px) / -2);
+  top: calc(var(--xhair-thickness, 2px) / -2);
+  background: var(--xhair-color, #42ff95);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.85);
 }
 
@@ -2958,4 +2968,316 @@ button {
   .mc-touch-mode .hud-slot-label {
     max-width: 38px;
   }
+}
+
+
+/* ===================== Bomb mode / tactical upgrade UI ===================== */
+.hud-money {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 800;
+  color: #8fe3a8;
+  letter-spacing: 0.04em;
+}
+
+.hud-armor-group {
+  margin-left: 8px;
+}
+
+.hud-armor-value {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 800;
+  color: #9ecbff;
+  line-height: 1;
+}
+
+.hud-bomb-status {
+  position: absolute;
+  top: 96px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 19;
+  padding: 5px 16px;
+  border-radius: 999px;
+  background: rgba(120, 18, 26, 0.9);
+  border: 1px solid rgba(255, 110, 120, 0.75);
+  color: #ffe1e4;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  animation: bomb-pulse 1s ease-in-out infinite;
+}
+
+@keyframes bomb-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 60, 80, 0.55); }
+  50% { box-shadow: 0 0 22px 4px rgba(255, 60, 80, 0.6); }
+}
+
+.hud-action-bar {
+  position: absolute;
+  left: 50%;
+  top: 60%;
+  transform: translateX(-50%);
+  z-index: 20;
+  width: 250px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(10, 14, 20, 0.86);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hud-action-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f4f8fc;
+  text-align: center;
+}
+
+.hud-action-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.25);
+  overflow: hidden;
+}
+
+.hud-action-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #f4a261, #ff5770);
+  transition: width 60ms linear;
+}
+
+.hud-spectate-badge {
+  position: absolute;
+  bottom: 130px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  padding: 6px 16px;
+  border-radius: var(--radius-md);
+  background: rgba(10, 14, 20, 0.86);
+  border: 1px solid var(--border-subtle);
+  color: #d9e6f4;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.buy-menu-layer,
+.debug-panel-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(5, 8, 12, 0.62);
+  backdrop-filter: blur(4px);
+}
+
+.buy-card,
+.debug-card {
+  width: min(720px, 92vw);
+  max-height: 88vh;
+  overflow: auto;
+  padding: 18px;
+  border-radius: var(--radius-md);
+  background: rgba(13, 19, 27, 0.96);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.buy-header,
+.debug-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.buy-title,
+.debug-title {
+  font-size: 17px;
+  font-weight: 800;
+  color: #f3f7fc;
+  margin: 0;
+}
+
+.buy-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.buy-money {
+  color: #8fe3a8;
+  font-family: var(--font-mono);
+  font-size: 18px;
+}
+
+.buy-phase {
+  color: var(--text-secondary);
+}
+
+.buy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.buy-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(24, 34, 47, 0.85);
+  color: #eef4fb;
+  cursor: pointer;
+  text-align: left;
+}
+
+.buy-item:hover:not(:disabled) {
+  border-color: var(--ct);
+  background: rgba(34, 52, 72, 0.95);
+}
+
+.buy-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.buy-item-name {
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.buy-item-price {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: #8fe3a8;
+}
+
+.buy-item.unaffordable .buy-item-price {
+  color: var(--danger);
+}
+
+.buy-hint,
+.debug-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.debug-table {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.debug-row {
+  display: grid;
+  grid-template-columns: 90px repeat(4, 1fr);
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+  color: #e6eef7;
+}
+
+.debug-row-head {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.debug-input {
+  width: 100%;
+  padding: 5px 8px;
+  font-family: var(--font-mono);
+}
+
+.mc-badge-bomb {
+  background: rgba(255, 196, 92, 0.14);
+  border: 1px solid rgba(255, 196, 92, 0.55);
+  color: #ffd28a;
+}
+.touch-interact-btn {
+  right: 164px;
+  bottom: 132px;
+}
+
+/* --- Full CS:GO armory buy popup (B menu) --- */
+.buy-card {
+  width: min(1080px, 95vw);
+}
+
+.buy-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.buy-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.buy-section-title {
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #9db4cc;
+  text-transform: uppercase;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(157, 180, 204, 0.18);
+}
+
+.buy-section-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(164px, 1fr));
+  gap: 8px;
+}
+
+.buy-item {
+  padding: 9px 11px;
+  gap: 3px;
+}
+
+.buy-item.knife-skin {
+  background: linear-gradient(135deg, rgba(38, 30, 58, 0.92), rgba(20, 26, 38, 0.92));
+  border-color: rgba(168, 128, 255, 0.35);
+}
+
+.buy-item.knife-skin:hover:not(:disabled) {
+  border-color: #b58cff;
+  background: linear-gradient(135deg, rgba(56, 42, 86, 0.96), rgba(28, 36, 52, 0.96));
+}
+
+.buy-item.owned {
+  border-color: rgba(96, 220, 150, 0.55);
+  opacity: 0.85;
+}
+
+.buy-item.buy-kind-grenade .buy-item-name {
+  color: #ffd9a0;
+}
+
+.hud-slot-strip {
+  max-width: 100%;
+  flex-wrap: wrap;
 }

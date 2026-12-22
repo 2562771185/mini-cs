@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { GRENADE_CONFIG } from '../../shared/config';
+import type { GrenadeWeaponId } from '../../shared/weapons';
 import type { Vec3 } from '../../shared/maps';
 import type { GrenadeSnapshot } from '../../shared/protocol';
 import type { WeaponId } from '../../shared/weapons';
@@ -40,14 +42,24 @@ interface ExplosionEntry {
   ringMat: THREE.MeshBasicMaterial;
   light: THREE.PointLight;
   lightPeak: number;
-  kind: 'he' | 'flash';
+  kind: GrenadeWeaponId;
+  age: number;
+  lifetime: number;
+}
+
+interface ZoneEntry {
+  group: THREE.Group;
+  materials: Array<{ mat: THREE.MeshBasicMaterial; baseOpacity: number }>;
+  light: THREE.PointLight | null;
+  lightPeak: number;
+  kind: 'smoke' | 'fire';
   age: number;
   lifetime: number;
 }
 
 interface GrenadeVisualEntry {
   id: string;
-  kind: 'he' | 'flash';
+  kind: GrenadeWeaponId;
   mesh: THREE.Group;
   trailAccum: number;
   lastPos: THREE.Vector3;
@@ -115,7 +127,16 @@ export class EffectsManager {
   private readonly decals: DecalEntry[] = [];
   private readonly particles: ParticleEntry[] = [];
   private readonly explosions: ExplosionEntry[] = [];
+  private readonly zones: ZoneEntry[] = [];
   private readonly grenades = new Map<string, GrenadeVisualEntry>();
+  private readonly casings: Array<{
+    mesh: THREE.Mesh;
+    vx: number;
+    vy: number;
+    vz: number;
+    age: number;
+    lifetime: number;
+  }> = [];
 
   // Shared reusable geometries & textures
   private readonly tracerGeo: THREE.CylinderGeometry;
@@ -124,6 +145,8 @@ export class EffectsManager {
   private readonly sphereGeo: THREE.SphereGeometry;
   private readonly ringGeo: THREE.RingGeometry;
   private readonly bulletHoleTex: THREE.CanvasTexture;
+  private readonly casingGeo: THREE.BoxGeometry;
+  private readonly casingMat: THREE.MeshBasicMaterial;
 
   constructor() {
     this.group = new THREE.Group();
@@ -135,6 +158,8 @@ export class EffectsManager {
     this.sphereGeo = new THREE.SphereGeometry(1, 16, 12);
     this.ringGeo = new THREE.RingGeometry(0.65, 1.0, 28);
     this.bulletHoleTex = createBulletHoleTexture();
+    this.casingGeo = new THREE.BoxGeometry(0.018, 0.018, 0.032);
+    this.casingMat = new THREE.MeshBasicMaterial({ color: '#d9b25f' });
   }
 
   spawnShotEffect(
@@ -148,9 +173,10 @@ export class EffectsManager {
     const end = new THREE.Vector3(hitPoint.x, hitPoint.y, hitPoint.z);
     const delta = end.clone().sub(start);
     const dist = delta.length();
+    const isGrenade = weaponId === 'he' || weaponId === 'flash' || weaponId === 'smoke' || weaponId === 'molotov' || weaponId === 'incendiary' || weaponId === 'decoy';
 
     // 1. Bullet tracer streak (skip for melee knife / grenades)
-    if (weaponId !== 'knife' && weaponId !== 'he' && weaponId !== 'flash' && dist > 0.35) {
+    if (weaponId !== 'knife' && !isGrenade && dist > 0.35) {
       const dir = delta.clone().divideScalar(dist);
       // Push tracer start slightly ahead of muzzle so it reads crisply
       const lead = Math.min(0.4, dist * 0.2);
@@ -183,6 +209,11 @@ export class EffectsManager {
       });
     }
 
+    // 1b. Ejected brass shell casing for firearms
+    if (weaponId !== 'knife' && !isGrenade) {
+      this.spawnShellCasing(start, delta, weaponId);
+    }
+
     // 2. Impact decal & spark/hit burst
     if (hitType === 'world') {
       const normal = hitNormal
@@ -201,6 +232,35 @@ export class EffectsManager {
       if (away.lengthSq() < 1e-4) away.set(0, 1, 0);
       this.spawnImpactParticles(end, away, hitType);
     }
+  }
+
+  private spawnShellCasing(start: THREE.Vector3, shotDelta: THREE.Vector3, weaponId: WeaponId): void {
+    while (this.casings.length >= 28) {
+      const oldest = this.casings.shift();
+      if (oldest) this.group.remove(oldest.mesh);
+    }
+    const mesh = new THREE.Mesh(this.casingGeo, this.casingMat);
+    const dir = shotDelta.clone();
+    if (dir.lengthSq() < 1e-4) dir.set(0, 0, -1);
+    dir.normalize();
+    // Eject up/right relative to the shot line
+    const side = new THREE.Vector3(-dir.z, 0, dir.x).normalize();
+    mesh.position.set(
+      start.x - dir.x * 0.25 + side.x * 0.12,
+      start.y + 0.05,
+      start.z - dir.z * 0.25 + side.z * 0.12,
+    );
+    mesh.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, 0);
+    this.group.add(mesh);
+    const power = weaponId === 'awp' ? 1.6 : weaponId === 'deagle' ? 1.35 : 1.1;
+    this.casings.push({
+      mesh,
+      vx: side.x * power + (Math.random() - 0.5) * 0.3,
+      vy: 1.1 + Math.random() * 0.4,
+      vz: side.z * power + (Math.random() - 0.5) * 0.3,
+      age: 0,
+      lifetime: 1.15,
+    });
   }
 
   private spawnBulletDecal(point: THREE.Vector3, normal: THREE.Vector3): void {
@@ -391,7 +451,7 @@ export class EffectsManager {
           (Math.random() - 0.5) * 0.3,
           0.35 + Math.random() * 0.3,
           (Math.random() - 0.5) * 0.3,
-          g.kind === 'flash' ? '#d4e8ff' : '#c9c4b8',
+          g.kind === 'flash' ? '#d4e8ff' : g.kind === 'smoke' ? '#e3e6e8' : g.kind === 'molotov' || g.kind === 'incendiary' ? '#ffb066' : '#c9c4b8',
           0.26,
           0.95,
           2.2,
@@ -414,15 +474,112 @@ export class EffectsManager {
     }
   }
 
-  spawnExplosion(pos: Vec3, kind: 'he' | 'flash'): void {
+  spawnExplosion(pos: Vec3, kind: GrenadeWeaponId): void {
     const origin = new THREE.Vector3(pos.x, pos.y, pos.z);
+
+    if (kind === 'smoke') {
+      const group = new THREE.Group();
+      group.position.set(origin.x, origin.y + 1.2, origin.z);
+      const mats: Array<{ mat: THREE.MeshBasicMaterial; baseOpacity: number }> = [];
+      const offsets: Array<[number, number, number, number]> = [
+        [0, 0, 0, 1],
+        [0.5, 0.15, 0.2, 0.78],
+        [-0.45, -0.1, -0.3, 0.82],
+        [0.15, -0.25, -0.5, 0.75],
+        [-0.3, 0.3, 0.45, 0.72],
+      ];
+      for (const [ox, oy, oz, sMul] of offsets) {
+        const mat = new THREE.MeshBasicMaterial({ color: '#c3c7cb', transparent: true, opacity: 0.82, depthWrite: false });
+        const mesh = new THREE.Mesh(this.sphereGeo, mat);
+        mesh.position.set(ox * GRENADE_CONFIG.smokeRadiusM, oy * GRENADE_CONFIG.smokeRadiusM, oz * GRENADE_CONFIG.smokeRadiusM);
+        mesh.scale.setScalar(GRENADE_CONFIG.smokeRadiusM * sMul);
+        group.add(mesh);
+        mats.push({ mat, baseOpacity: 0.82 });
+      }
+      this.group.add(group);
+      this.zones.push({
+        group,
+        materials: mats,
+        light: null,
+        lightPeak: 0,
+        kind: 'smoke',
+        age: 0,
+        lifetime: GRENADE_CONFIG.smokeDurationSec,
+      });
+      // Puff of gray particles on deployment
+      for (let i = 0; i < 16; i++) {
+        const theta = Math.random() * Math.PI * 2;
+        const spd = 1.5 + Math.random() * 3;
+        this.spawnParticle(origin.clone().add(new THREE.Vector3(0, 0.6, 0)), Math.cos(theta) * spd, 0.8 + Math.random() * 1.4, Math.sin(theta) * spd, '#d5d8db', 0.6 + Math.random() * 0.5, 3.2, GRENADE_CONFIG.smokeDurationSec * 0.6, -0.1, 1.8, false);
+      }
+      return;
+    }
+
+    if (kind === 'molotov' || kind === 'incendiary') {
+      const group = new THREE.Group();
+      group.position.set(origin.x, origin.y + 0.06, origin.z);
+      const mats: Array<{ mat: THREE.MeshBasicMaterial; baseOpacity: number }> = [];
+      const discMat = new THREE.MeshBasicMaterial({
+        color: '#ff7a1f',
+        transparent: true,
+        opacity: 0.55,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const disc = new THREE.Mesh(this.ringGeo, discMat);
+      disc.rotation.x = -Math.PI / 2;
+      disc.scale.setScalar(GRENADE_CONFIG.fireRadiusM * 1.02);
+      group.add(disc);
+      mats.push({ mat: discMat, baseOpacity: 0.55 });
+      const coreMat = new THREE.MeshBasicMaterial({ color: '#ffd36b', transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+      const core = new THREE.Mesh(this.ringGeo, coreMat);
+      core.rotation.x = -Math.PI / 2;
+      core.position.y = 0.02;
+      core.scale.setScalar(GRENADE_CONFIG.fireRadiusM * 0.55);
+      group.add(core);
+      mats.push({ mat: coreMat, baseOpacity: 0.6 });
+      const light = new THREE.PointLight('#ff8a3a', 7, 14);
+      light.position.y = 0.8;
+      group.add(light);
+      this.group.add(group);
+      this.zones.push({
+        group,
+        materials: mats,
+        light,
+        lightPeak: 7,
+        kind: 'fire',
+        age: 0,
+        lifetime: GRENADE_CONFIG.fireDurationSec,
+      });
+      for (let i = 0; i < 18; i++) {
+        const theta = Math.random() * Math.PI * 2;
+        const r = Math.random() * GRENADE_CONFIG.fireRadiusM * 0.8;
+        this.spawnParticle(
+          new THREE.Vector3(origin.x + Math.cos(theta) * r, origin.y + 0.15, origin.z + Math.sin(theta) * r),
+          (Math.random() - 0.5) * 0.3,
+          1.2 + Math.random() * 1.2,
+          (Math.random() - 0.5) * 0.3,
+          i % 2 === 0 ? '#ff9a2e' : '#ffd36b',
+          0.35 + Math.random() * 0.3,
+          0.9,
+          0.5,
+          0.6,
+          2.4,
+          true,
+        );
+      }
+      return;
+    }
+
     const expGroup = new THREE.Group();
     expGroup.position.copy(origin);
 
     const isHe = kind === 'he';
+    const isDecoy = kind === 'decoy';
 
     const fireballMat = new THREE.MeshBasicMaterial({
-      color: isHe ? '#ff8b24' : '#ffffff',
+      color: isHe ? '#ff8b24' : isDecoy ? '#c9c4b8' : '#ffffff',
       transparent: true,
       opacity: 0.95,
       blending: THREE.AdditiveBlending,
@@ -433,7 +590,7 @@ export class EffectsManager {
     expGroup.add(fireball);
 
     const ringMat = new THREE.MeshBasicMaterial({
-      color: isHe ? '#ffd070' : '#cceeff',
+      color: isHe ? '#ffd070' : isDecoy ? '#d9d4c8' : '#cceeff',
       transparent: true,
       opacity: 0.85,
       blending: THREE.AdditiveBlending,
@@ -462,7 +619,7 @@ export class EffectsManager {
       lightPeak,
       kind,
       age: 0,
-      lifetime: isHe ? 0.58 : 0.26,
+      lifetime: isHe ? 0.58 : isDecoy ? 0.22 : 0.26,
     });
 
     if (isHe) {
@@ -587,6 +744,60 @@ export class EffectsManager {
       }
     }
 
+    // Update shell casings
+    for (let i = this.casings.length - 1; i >= 0; i--) {
+      const c = this.casings[i];
+      c.age += safeDt;
+      if (c.age >= c.lifetime) {
+        this.group.remove(c.mesh);
+        this.casings.splice(i, 1);
+      } else {
+        c.vy -= 9.0 * safeDt;
+        c.mesh.position.x += c.vx * safeDt;
+        c.mesh.position.y += c.vy * safeDt;
+        c.mesh.position.z += c.vz * safeDt;
+        c.mesh.rotation.x += safeDt * 14;
+        c.mesh.rotation.z += safeDt * 9;
+        if (c.mesh.position.y < 0.02) {
+          c.mesh.position.y = 0.02;
+          c.vy = Math.abs(c.vy) * 0.3;
+          c.vx *= 0.5;
+          c.vz *= 0.5;
+        }
+      }
+    }
+
+    // Update lingering smoke / fire zones
+    for (let i = this.zones.length - 1; i >= 0; i--) {
+      const zone = this.zones[i];
+      zone.age += safeDt;
+      if (zone.age >= zone.lifetime) {
+        this.group.remove(zone.group);
+        for (const m of zone.materials) m.mat.dispose();
+        this.zones.splice(i, 1);
+        continue;
+      }
+      const fadeIn = Math.min(1, zone.age / 0.35);
+      const fadeOut = Math.min(1, (zone.lifetime - zone.age) / 1.4);
+      const alpha = Math.min(fadeIn, fadeOut);
+      for (const m of zone.materials) {
+        m.mat.opacity = m.baseOpacity * alpha;
+      }
+      if (zone.kind === 'fire') {
+        const pulse = 0.85 + 0.15 * Math.sin(zone.age * 14);
+        zone.group.scale.setScalar(pulse);
+        if (zone.light) zone.light.intensity = zone.lightPeak * alpha * pulse;
+        if (Math.random() < safeDt * 28) {
+          const theta = Math.random() * Math.PI * 2;
+          const r = Math.random() * GRENADE_CONFIG.fireRadiusM * 0.75;
+          const p = zone.group.position;
+          this.spawnParticle(new THREE.Vector3(p.x + Math.cos(theta) * r, p.y + 0.1, p.z + Math.sin(theta) * r), (Math.random() - 0.5) * 0.25, 1.0 + Math.random() * 1.0, (Math.random() - 0.5) * 0.25, Math.random() < 0.5 ? '#ff9a2e' : '#ffd36b', 0.3 + Math.random() * 0.25, 0.8, 0.45, 0.4, 2.2, true);
+        }
+      } else {
+        zone.group.rotation.y += safeDt * 0.12;
+      }
+    }
+
     // Update explosions
     for (let i = this.explosions.length - 1; i >= 0; i--) {
       const exp = this.explosions[i];
@@ -635,12 +846,23 @@ export class EffectsManager {
     }
     this.particles.length = 0;
 
+    for (const c of this.casings) {
+      this.group.remove(c.mesh);
+    }
+    this.casings.length = 0;
+
     for (const exp of this.explosions) {
       this.group.remove(exp.group);
       exp.fireballMat.dispose();
       exp.ringMat.dispose();
     }
     this.explosions.length = 0;
+
+    for (const zone of this.zones) {
+      this.group.remove(zone.group);
+      for (const m of zone.materials) m.mat.dispose();
+    }
+    this.zones.length = 0;
 
     for (const entry of this.grenades.values()) {
       this.group.remove(entry.mesh);
@@ -657,5 +879,7 @@ export class EffectsManager {
     this.sphereGeo.dispose();
     this.ringGeo.dispose();
     this.bulletHoleTex.dispose();
+    this.casingGeo.dispose();
+    this.casingMat.dispose();
   }
 }

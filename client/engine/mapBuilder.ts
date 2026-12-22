@@ -115,6 +115,24 @@ export function buildMap(map: MapDef, maxAnisotropy = 4): BuiltMap {
     group.add(mesh);
   }
 
+  // Visual-only bombsite painted pads (drawn from map.bombSites; not part of collision boxes)
+  if (map.bombSites) {
+    for (const site of map.bombSites) {
+      const width = site.maxX - site.minX;
+      const depth = site.maxZ - site.minZ;
+      const matName = site.name === 'A' ? 'site_mark_a' : 'site_mark_b';
+      const geom = new THREE.BoxGeometry(width, 0.02, depth);
+      applyWorldBoxUVs(geom, width, 0.02, depth, matName);
+      geometriesToDispose.push(geom);
+      const mesh = new THREE.Mesh(geom, getProceduralMaterial(matName, maxAnisotropy));
+      mesh.name = `bombsite_pad_${site.name}`;
+      mesh.position.set((site.minX + site.maxX) * 0.5, 0.015, (site.minZ + site.maxZ) * 0.5);
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    }
+  }
+
   // Lighting setup aligned with MapDef bounds & palette
   const centerX = (map.bounds.minX + map.bounds.maxX) * 0.5;
   const centerZ = (map.bounds.minZ + map.bounds.maxZ) * 0.5;
@@ -176,6 +194,15 @@ export function buildMap(map: MapDef, maxAnisotropy = 4): BuiltMap {
     crossFill.target.position.set(centerX, 0, centerZ);
     group.add(crossFill);
     group.add(crossFill.target);
+  }
+
+  // Indoor warm point lights (B tunnels / catwalk / lower tunnels) — dimmer than daylight
+  if (map.indoorLights && map.indoorLights.length > 0) {
+    for (const def of map.indoorLights) {
+      const light = new THREE.PointLight(def.color, def.intensity, def.distance, 2);
+      light.position.set(def.x, def.y, def.z);
+      group.add(light);
+    }
   }
 
   // Gradient atmospheric sky dome

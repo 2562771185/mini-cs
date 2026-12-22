@@ -17,6 +17,7 @@ import {
   getMapShortName,
   saveStoredLoadout,
 } from './lobby';
+import { HUD_CUSTOMIZATION_LIMITS, VISUAL_CONFIG } from '../../shared/config';
 
 export type TouchModePreference = 'auto' | 'on' | 'off';
 
@@ -25,6 +26,23 @@ export interface UISettings {
   masterVolume: number;
   muted: boolean;
   touchMode: TouchModePreference;
+  crosshairColor: string;
+  crosshairSize: number;
+  crosshairGap: number;
+  hudScale: number;
+  hudOpacity: number;
+}
+
+export function modeBadgeClass(mode: GameMode): string {
+  if (mode === 'tdm') return 'mc-badge mc-badge-tdm';
+  if (mode === 'bomb') return 'mc-badge mc-badge-bomb';
+  return 'mc-badge mc-badge-ffa';
+}
+
+export function modeBadgeLabel(mode: GameMode): string {
+  if (mode === 'tdm') return '团队死斗 TDM';
+  if (mode === 'bomb') return '爆破模式 BOMB';
+  return '个人混战 FFA';
 }
 
 export interface MatchEndInfo {
@@ -47,6 +65,7 @@ export interface ScoreboardCallbacks {
   onTouchModePreferenceChange?: (pref: TouchModePreference) => void;
   onCloseScoreboard?: () => void;
   onRestartMatch?: () => void;
+  onAppearanceChange?: (settings: UISettings) => void;
 }
 
 interface ScoreboardRowData {
@@ -60,18 +79,25 @@ interface ScoreboardRowData {
   alive: boolean;
   isSelf: boolean;
   isHost: boolean;
+  money?: number;
 }
 
 const STORAGE_SENS_KEY = 'minics_sensitivity';
 const STORAGE_VOL_KEY = 'minics_volume';
 const STORAGE_MUTE_KEY = 'minics_muted';
 const STORAGE_TOUCH_MODE_KEY = 'minics_touch_mode';
+const STORAGE_APPEARANCE_KEY = 'minics_hud_appearance';
 
 export function loadStoredSettings(): UISettings {
   let sensitivity = 1.0;
   let masterVolume = 0.7;
   let muted = false;
   let touchMode: TouchModePreference = 'auto';
+  let crosshairColor: string = VISUAL_CONFIG.crosshair.color;
+  let crosshairSize: number = VISUAL_CONFIG.crosshair.size;
+  let crosshairGap: number = VISUAL_CONFIG.crosshair.gap;
+  let hudScale: number = VISUAL_CONFIG.hud.scale;
+  let hudOpacity: number = VISUAL_CONFIG.hud.opacity;
   try {
     const rawSens = localStorage.getItem(STORAGE_SENS_KEY);
     if (rawSens !== null && rawSens.trim() !== '') {
@@ -87,10 +113,39 @@ export function loadStoredSettings(): UISettings {
     if (m === 'true') muted = true;
     const tm = localStorage.getItem(STORAGE_TOUCH_MODE_KEY);
     if (tm === 'auto' || tm === 'on' || tm === 'off') touchMode = tm;
+    const rawApp = localStorage.getItem(STORAGE_APPEARANCE_KEY);
+    if (rawApp) {
+      const app = JSON.parse(rawApp) as Partial<UISettings>;
+      if (typeof app.crosshairColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(app.crosshairColor)) {
+        crosshairColor = app.crosshairColor;
+      }
+      if (typeof app.crosshairSize === 'number' && Number.isFinite(app.crosshairSize)) {
+        crosshairSize = app.crosshairSize;
+      }
+      if (typeof app.crosshairGap === 'number' && Number.isFinite(app.crosshairGap)) {
+        crosshairGap = app.crosshairGap;
+      }
+      if (typeof app.hudScale === 'number' && Number.isFinite(app.hudScale)) {
+        hudScale = app.hudScale;
+      }
+      if (typeof app.hudOpacity === 'number' && Number.isFinite(app.hudOpacity)) {
+        hudOpacity = app.hudOpacity;
+      }
+    }
   } catch {
     // Ignore storage errors
   }
-  return { sensitivity, masterVolume, muted, touchMode };
+  return {
+    sensitivity,
+    masterVolume,
+    muted,
+    touchMode,
+    crosshairColor,
+    crosshairSize,
+    crosshairGap,
+    hudScale,
+    hudOpacity,
+  };
 }
 
 function saveStoredSettings(settings: UISettings): void {
@@ -99,6 +154,16 @@ function saveStoredSettings(settings: UISettings): void {
     localStorage.setItem(STORAGE_VOL_KEY, settings.masterVolume.toFixed(2));
     localStorage.setItem(STORAGE_MUTE_KEY, String(settings.muted));
     localStorage.setItem(STORAGE_TOUCH_MODE_KEY, settings.touchMode);
+    localStorage.setItem(
+      STORAGE_APPEARANCE_KEY,
+      JSON.stringify({
+        crosshairColor: settings.crosshairColor,
+        crosshairSize: settings.crosshairSize,
+        crosshairGap: settings.crosshairGap,
+        hudScale: settings.hudScale,
+        hudOpacity: settings.hudOpacity,
+      }),
+    );
   } catch {
     // Ignore storage errors
   }
@@ -549,7 +614,126 @@ export class ScoreboardMenuView {
     this.keyNoteEl.textContent =
       '快捷操作：WASD 移动 · Shift 静步 · Ctrl 蹲下 · R 换弹 · 1-5 切枪 · Tab 记分板 · T 聊天';
 
-    rightCol.append(settingsTitle, sensRow, volRow, muteRow, touchRow, this.keyNoteEl);
+    // Crosshair & HUD appearance settings (Prompt 5)
+    const appearanceSection = document.createElement('div');
+    appearanceSection.className = 'setting-row appearance-settings';
+    appearanceSection.dataset.testid = 'appearance-settings';
+    const appearanceTitle = document.createElement('div');
+    appearanceTitle.className = 'setting-head';
+    const appearanceLbl = document.createElement('span');
+    appearanceLbl.textContent = '准星与 HUD 外观';
+    appearanceTitle.appendChild(appearanceLbl);
+    appearanceSection.appendChild(appearanceTitle);
+
+    const emitAppearance = (): void => {
+      saveStoredSettings(this.settings);
+      this.callbacks.onAppearanceChange?.(this.getSettings());
+    };
+
+    // Crosshair color
+    const colorRow = document.createElement('div');
+    colorRow.className = 'setting-head';
+    const colorLbl = document.createElement('label');
+    colorLbl.textContent = '准星颜色';
+    const colorInput = document.createElement('input');
+    colorInput.type = 'color';
+    colorInput.value = this.settings.crosshairColor;
+    colorInput.dataset.testid = 'crosshair-color';
+    colorInput.addEventListener('input', () => {
+      this.settings = { ...this.settings, crosshairColor: colorInput.value };
+      emitAppearance();
+    });
+    colorRow.append(colorLbl, colorInput);
+    appearanceSection.appendChild(colorRow);
+
+    const makeRangeRow = (
+      label: string,
+      testId: string,
+      min: number,
+      max: number,
+      step: number,
+      getVal: () => number,
+      setVal: (v: number) => void,
+      format: (v: number) => string,
+    ): void => {
+      const row = document.createElement('div');
+      row.className = 'setting-row';
+      const head = document.createElement('div');
+      head.className = 'setting-head';
+      const lbl = document.createElement('label');
+      lbl.textContent = label;
+      const valEl = document.createElement('span');
+      valEl.className = 'setting-val tabular';
+      valEl.textContent = format(getVal());
+      head.append(lbl, valEl);
+      const range = document.createElement('input');
+      range.type = 'range';
+      range.className = 'mc-range';
+      range.min = String(min);
+      range.max = String(max);
+      range.step = String(step);
+      range.value = String(getVal());
+      range.dataset.testid = testId;
+      range.addEventListener('input', () => {
+        const v = Math.max(min, Math.min(max, Number(range.value) || min));
+        setVal(v);
+        valEl.textContent = format(v);
+        emitAppearance();
+      });
+      row.append(head, range);
+      appearanceSection.appendChild(row);
+    };
+
+    makeRangeRow(
+      '准星大小',
+      'crosshair-size',
+      HUD_CUSTOMIZATION_LIMITS.crosshairSize.min,
+      HUD_CUSTOMIZATION_LIMITS.crosshairSize.max,
+      HUD_CUSTOMIZATION_LIMITS.crosshairSize.step,
+      () => this.settings.crosshairSize,
+      (v) => {
+        this.settings = { ...this.settings, crosshairSize: v };
+      },
+      (v) => `${v} px`,
+    );
+    makeRangeRow(
+      '准星间隙',
+      'crosshair-gap',
+      HUD_CUSTOMIZATION_LIMITS.crosshairGap.min,
+      HUD_CUSTOMIZATION_LIMITS.crosshairGap.max,
+      HUD_CUSTOMIZATION_LIMITS.crosshairGap.step,
+      () => this.settings.crosshairGap,
+      (v) => {
+        this.settings = { ...this.settings, crosshairGap: v };
+      },
+      (v) => `${v} px`,
+    );
+    makeRangeRow(
+      'HUD 缩放',
+      'hud-scale',
+      HUD_CUSTOMIZATION_LIMITS.hudScale.min,
+      HUD_CUSTOMIZATION_LIMITS.hudScale.max,
+      HUD_CUSTOMIZATION_LIMITS.hudScale.step,
+      () => this.settings.hudScale,
+      (v) => {
+        this.settings = { ...this.settings, hudScale: v };
+      },
+      (v) => `${Math.round(v * 100)}%`,
+    );
+    makeRangeRow(
+      'HUD 透明度',
+      'hud-opacity',
+      HUD_CUSTOMIZATION_LIMITS.hudOpacity.min,
+      HUD_CUSTOMIZATION_LIMITS.hudOpacity.max,
+      HUD_CUSTOMIZATION_LIMITS.hudOpacity.step,
+      () => this.settings.hudOpacity,
+      (v) => {
+        this.settings = { ...this.settings, hudOpacity: v };
+      },
+      (v) => `${Math.round(v * 100)}%`,
+    );
+
+    rightCol.append(settingsTitle, sensRow, volRow, muteRow, touchRow, appearanceSection, this.keyNoteEl);
     pauseBody.append(leftCol, rightCol);
 
     // Footer
@@ -633,11 +817,10 @@ export class ScoreboardMenuView {
     }
     if (room) {
       this.sbRoomNameEl.textContent = room.name;
-      this.sbModeBadgeEl.className =
-        room.mode === 'tdm' ? 'mc-badge mc-badge-tdm' : 'mc-badge mc-badge-ffa';
-      this.sbModeBadgeEl.textContent = room.mode === 'tdm' ? '团队死斗 TDM' : '个人混战 FFA';
+      this.sbModeBadgeEl.className = modeBadgeClass(room.mode);
+      this.sbModeBadgeEl.textContent = modeBadgeLabel(room.mode);
       this.sbMapBadgeEl.textContent = getMapShortName(room.mapId);
-      this.teamSectionEl.classList.toggle('hidden', room.mode !== 'tdm');
+      this.teamSectionEl.classList.toggle('hidden', room.mode === 'ffa');
       this.updateTeamSwitchButtons();
       this.updateRestartButtonVisibility();
     }
@@ -668,11 +851,10 @@ export class ScoreboardMenuView {
 
     if (match) {
       this.sbTimerEl.textContent = formatMatchTime(match.timeRemainingSec);
-      this.sbModeBadgeEl.className =
-        match.mode === 'tdm' ? 'mc-badge mc-badge-tdm' : 'mc-badge mc-badge-ffa';
-      this.sbModeBadgeEl.textContent = match.mode === 'tdm' ? '团队死斗 TDM' : '个人混战 FFA';
+      this.sbModeBadgeEl.className = modeBadgeClass(match.mode);
+      this.sbModeBadgeEl.textContent = modeBadgeLabel(match.mode);
       this.sbMapBadgeEl.textContent = getMapShortName(match.mapId);
-      this.teamSectionEl.classList.toggle('hidden', match.mode !== 'tdm');
+      this.teamSectionEl.classList.toggle('hidden', match.mode === 'ffa');
     }
 
     if (this.pauseOpen) {
@@ -731,7 +913,7 @@ export class ScoreboardMenuView {
     const scores = info.scores ?? this.match?.scores ?? { ct: 0, t: 0 };
 
     this.endWinnerEl.style.color = '#f3f7fc';
-    if (mode === 'tdm') {
+    if (mode === 'tdm' || mode === 'bomb') {
       if (info.winner === 'ct') {
         this.endWinnerEl.textContent = 'CT 蓝方胜利！';
         this.endWinnerEl.style.color = 'var(--ct)';
@@ -878,6 +1060,7 @@ export class ScoreboardMenuView {
           alive: true,
           isSelf: rp.id === this.localPlayerId,
           isHost: rp.isHost,
+          money: undefined,
         });
       }
     }
@@ -899,6 +1082,7 @@ export class ScoreboardMenuView {
         alive: sp.alive,
         isSelf: sp.id === this.localPlayerId,
         isHost: existing?.isHost ?? (this.room?.hostId === sp.id),
+        money: sp.money,
       });
     }
 
@@ -913,16 +1097,17 @@ export class ScoreboardMenuView {
     const mode: GameMode = this.match?.mode ?? this.room?.mode ?? 'tdm';
     const scores = this.match?.scores ?? { ct: 0, t: 0 };
 
-    if (mode === 'tdm') {
+    if (mode === 'tdm' || mode === 'bomb') {
       const grid = document.createElement('div');
       grid.className = 'sb-tdm-grid';
 
       const ctRows = rows.filter((r) => r.team === 'ct');
       const tRows = rows.filter((r) => r.team === 't');
+      const bombCols = mode === 'bomb';
 
       grid.append(
-        this.buildTeamPanel('反恐精英 CT', 'team-ct', 'team-text-ct', scores.ct, ctRows, false),
-        this.buildTeamPanel('恐怖分子 T', 'team-t', 'team-text-t', scores.t, tRows, false),
+        this.buildTeamPanel('反恐精英 CT', 'team-ct', 'team-text-ct', scores.ct, ctRows, false, bombCols),
+        this.buildTeamPanel('恐怖分子 T', 'team-t', 'team-text-t', scores.t, tRows, false, bombCols),
       );
       container.appendChild(grid);
     } else {
@@ -946,6 +1131,7 @@ export class ScoreboardMenuView {
     score: number,
     rows: ScoreboardRowData[],
     showRank: boolean,
+    showBombCols = false,
   ): HTMLDivElement {
     const panel = document.createElement('div');
     panel.className = `sb-team-panel ${panelClass}`;
@@ -964,7 +1150,10 @@ export class ScoreboardMenuView {
     table.className = 'sb-table';
     const thead = document.createElement('thead');
     const hrow = document.createElement('tr');
-    for (const label of ['玩家', '击杀 K', '死亡 D', 'K/D', '爆头 HS', '延迟']) {
+    const colLabels = showBombCols
+      ? ['玩家', '击杀 K', '死亡 D', 'K/D', '爆头 HS', '金钱', '状态', '延迟']
+      : ['玩家', '击杀 K', '死亡 D', 'K/D', '爆头 HS', '延迟'];
+    for (const label of colLabels) {
       const th = document.createElement('th');
       th.textContent = label;
       hrow.appendChild(th);
@@ -975,7 +1164,7 @@ export class ScoreboardMenuView {
     if (rows.length === 0) {
       const emptyRow = document.createElement('tr');
       const emptyTd = document.createElement('td');
-      emptyTd.colSpan = 6;
+      emptyTd.colSpan = colLabels.length;
       emptyTd.className = 'sb-empty';
       emptyTd.textContent = '暂无玩家';
       emptyRow.appendChild(emptyTd);
@@ -1031,12 +1220,25 @@ export class ScoreboardMenuView {
         tdHs.className = 'tabular';
         tdHs.textContent = String(row.headshots);
 
+        if (showBombCols) {
+          const tdMoney = document.createElement('td');
+          tdMoney.className = 'tabular';
+          tdMoney.textContent = `$${row.money ?? 0}`;
+          tdMoney.style.color = '#8fe3a8';
+          const tdAlive = document.createElement('td');
+          tdAlive.textContent = row.alive ? '存活' : '阵亡';
+          tdAlive.style.color = row.alive ? 'var(--success)' : 'var(--danger)';
+          tr.append(tdName, tdK, tdD, tdKd, tdHs, tdMoney, tdAlive);
+        } else {
+          tr.append(tdName, tdK, tdD, tdKd, tdHs);
+        }
+
         const tdPing = document.createElement('td');
         tdPing.className = 'tabular';
         tdPing.textContent = `${Math.max(0, Math.round(row.pingMs))} ms`;
         tdPing.style.color = pingColor(row.pingMs);
 
-        tr.append(tdName, tdK, tdD, tdKd, tdHs, tdPing);
+        tr.appendChild(tdPing);
         tbody.appendChild(tr);
       });
     }

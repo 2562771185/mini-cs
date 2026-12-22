@@ -15,6 +15,10 @@ import type { CreateRoomParams, JoinRoomParams } from './lobby';
 import { ScoreboardMenuView } from './scoreboard';
 import type { MatchEndInfo, TouchModePreference, UISettings } from './scoreboard';
 import { TouchControlsOverlay } from './touchControls';
+import { BuyMenuView } from './buyMenu';
+import { DebugPanelView } from './debugPanel';
+import type { BuyItemId, WeaponDebugOverride } from '../../shared/config';
+import type { WeaponId } from '../../shared/weapons';
 
 export type {
   ChatDisplayMessage,
@@ -52,6 +56,9 @@ export interface UICallbacks {
   onTouchReload?: () => void;
   onTouchScopeToggle?: () => void;
   onTouchModeChange?: (enabled: boolean) => void;
+  onBuy?: (item: BuyItemId) => void;
+  onDebugApply?: (weaponId: WeaponId, patch: WeaponDebugOverride) => void;
+  onTouchInteractChange?: (active: boolean) => void;
 }
 
 function isTouchQueryForced(): boolean {
@@ -81,6 +88,8 @@ export class UIManager {
   private readonly hud: HudView;
   private readonly scoreboard: ScoreboardMenuView;
   private readonly touchControls: TouchControlsOverlay;
+  private readonly buyMenu: BuyMenuView;
+  private readonly debugPanel: DebugPanelView;
 
   private callbacks: UICallbacks;
   private loadout: Loadout;
@@ -136,6 +145,7 @@ export class UIManager {
       onOpenMenu: () => this.openPauseMenu(),
       onToggleScoreboard: (visible) => this.setScoreboardVisible(visible),
       onOpenChat: () => this.openChatInput(),
+      onInteractChange: (active) => this.callbacks.onTouchInteractChange?.(active),
     });
 
     this.scoreboard = new ScoreboardMenuView(
@@ -172,9 +182,28 @@ export class UIManager {
           this.syncTouchOverlayBlocked();
         },
         onRestartMatch: () => this.callbacks.onRestartMatch?.(),
+        onAppearanceChange: (settings) => this.hud.applyAppearance(settings),
       },
       this.loadout,
     );
+    this.hud.applyAppearance(this.scoreboard.getSettings());
+
+    this.buyMenu = new BuyMenuView(this.root, {
+      onBuy: (item) => this.callbacks.onBuy?.(item),
+      onClose: () => {
+        this.closeBuyMenu();
+        this.callbacks.onRequestPointerLock?.();
+      },
+    });
+
+    this.debugPanel = new DebugPanelView(this.root, {
+      onApply: (weaponId, patch) => this.callbacks.onDebugApply?.(weaponId, patch),
+      onClose: () => {
+        this.debugPanel.hide();
+        this.syncTouchOverlayBlocked();
+        this.callbacks.onRequestPointerLock?.();
+      },
+    });
 
     this.lobby = new LobbyView(
       this.root,
@@ -232,6 +261,8 @@ export class UIManager {
   }
 
   public showLobby(): void {
+    this.buyMenu.hide();
+    this.debugPanel.hide();
     this.touchControls.resetInputs();
     this.touchControls.setInGame(false);
     this.scoreboard.hideAll();
@@ -243,6 +274,8 @@ export class UIManager {
   }
 
   public showGame(): void {
+    this.buyMenu.hide();
+    this.debugPanel.hide();
     this.lobby.hide();
     this.scoreboard.hideAll();
     this.hud.setPauseMenuOpen(false);
@@ -298,9 +331,62 @@ export class UIManager {
       this.touchControls.setAlive(lp.alive);
       const wep = WEAPONS[lp.weaponId];
       this.touchControls.setWeaponScopeState(Boolean(wep?.canScope), lp.alive && lp.scoped);
+      this.buyMenu.update(lp.money ?? 0, lp.team, state.match?.bomb ?? null, lp);
     } else {
       this.touchControls.setAlive(false);
+      this.buyMenu.update(0, 'ct', state.match?.bomb ?? null, null);
     }
+  }
+
+  public openBuyMenu(): void {
+    if (this.lobby.isVisible() || this.scoreboard.isMatchEndOpen()) return;
+    this.touchControls.resetInputs();
+    this.hud.closeChatInput();
+    this.scoreboard.setScoreboardVisible(false);
+    this.touchControls.setScoreboardActive(false);
+    this.buyMenu.show();
+    this.syncTouchOverlayBlocked();
+  }
+
+  public closeBuyMenu(): void {
+    this.buyMenu.hide();
+    this.syncTouchOverlayBlocked();
+  }
+
+  public isBuyMenuOpen(): boolean {
+    return this.buyMenu.isOpen();
+  }
+
+  public toggleDebugPanel(): void {
+    if (this.debugPanel.isOpen()) {
+      this.debugPanel.hide();
+    } else {
+      this.touchControls.resetInputs();
+      this.hud.closeChatInput();
+      this.debugPanel.show();
+    }
+    this.syncTouchOverlayBlocked();
+  }
+
+  public closeDebugPanel(): void {
+    this.debugPanel.hide();
+    this.syncTouchOverlayBlocked();
+  }
+
+  public isDebugPanelOpen(): boolean {
+    return this.debugPanel.isOpen();
+  }
+
+  public setDebugMode(mode: 'tdm' | 'ffa' | 'bomb'): void {
+    this.debugPanel.setMode(mode);
+  }
+
+  public setSpectateBadge(text: string | null): void {
+    this.hud.setSpectateBadge(text);
+  }
+
+  public applyAppearance(settings: UISettings): void {
+    this.hud.applyAppearance(settings);
   }
 
   public pushKill(kill: KillFeedEntry): void {
@@ -342,6 +428,7 @@ export class UIManager {
   }
 
   public resetMatchUI(): void {
+    this.buyMenu.hide();
     this.hideMatchEnd();
     this.hud.resetMatchEffects();
     this.scoreboard.resetMatchStats();
@@ -468,6 +555,8 @@ export class UIManager {
     }
     this.toastTimers.clear();
     this.touchControls.dispose();
+    this.buyMenu.dispose();
+    this.debugPanel.dispose();
     this.lobby.dispose();
     this.hud.dispose();
     this.scoreboard.dispose();
@@ -502,7 +591,9 @@ export class UIManager {
       this.lobby.isVisible() ||
       this.scoreboard.isPauseMenuOpen() ||
       this.scoreboard.isMatchEndOpen() ||
-      this.hud.isChatInputOpen();
+      this.hud.isChatInputOpen() ||
+      this.buyMenu.isOpen() ||
+      this.debugPanel.isOpen();
     this.touchControls.setOverlayBlocked(blocked);
   }
 

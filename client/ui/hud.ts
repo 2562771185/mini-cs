@@ -1,14 +1,17 @@
 import { MAPS } from '../../shared/maps';
 import type { MapDef, MapId, Vec3 } from '../../shared/maps';
 import type {
+  BombMatchInfo,
   GameEvent,
+  GameMode,
   Loadout,
   MatchState,
   PlayerSnapshot,
   ServerMessage,
   Team,
 } from '../../shared/protocol';
-import { DEFAULT_LOADOUT, WEAPONS } from '../../shared/weapons';
+import { DEFAULT_LOADOUT, WEAPONS, getWeaponBySlot } from '../../shared/weapons';
+import { getEffectiveWeapon } from '../../shared/config';
 import type { WeaponId, WeaponSlot } from '../../shared/weapons';
 import {
   formatMatchTime,
@@ -127,7 +130,7 @@ export class HudView {
   private lastLocalYaw = 0;
   private lastLocalScoped = false;
   private lastLocalTeam: Team = 'ffa';
-  private lastMode: 'tdm' | 'ffa' = 'tdm';
+  private lastMode: GameMode = 'tdm';
   private lastPlayers: readonly PlayerSnapshot[] = [];
 
   // Animation states
@@ -166,6 +169,13 @@ export class HudView {
   private readonly topRightVal: HTMLDivElement;
   private readonly timerEl: HTMLDivElement;
   private readonly matchMetaEl: HTMLDivElement;
+  private readonly moneyEl: HTMLDivElement;
+  private readonly bombStatusEl: HTMLDivElement;
+  private readonly actionBarEl: HTMLDivElement;
+  private readonly actionFillEl: HTMLDivElement;
+  private readonly actionLabelEl: HTMLSpanElement;
+  private readonly spectateBadgeEl: HTMLDivElement;
+  private customCrosshairGap = 4;
 
   // Radar refs
   private readonly radarCanvas: HTMLCanvasElement;
@@ -181,6 +191,8 @@ export class HudView {
   private readonly spawnProtEl: HTMLSpanElement;
   private readonly hpValueEl: HTMLSpanElement;
   private readonly hpFillEl: HTMLDivElement;
+  private readonly armorGroupEl: HTMLDivElement;
+  private readonly armorValueEl: HTMLSpanElement;
 
   // Weapon & slot strip refs
   private readonly weaponNameEl: HTMLDivElement;
@@ -285,7 +297,11 @@ export class HudView {
     this.matchMetaEl = document.createElement('div');
     this.matchMetaEl.className = 'hud-match-meta';
     this.matchMetaEl.textContent = '迷你沙漠 · 目标 30';
-    centerClock.append(this.timerEl, this.matchMetaEl);
+    this.moneyEl = document.createElement('div');
+    this.moneyEl.className = 'hud-money tabular hidden';
+    this.moneyEl.dataset.testid = 'hud-money';
+    this.moneyEl.textContent = '$800';
+    centerClock.append(this.timerEl, this.matchMetaEl, this.moneyEl);
 
     this.topRightBox = document.createElement('div');
     this.topRightBox.className = 'hud-score-box score-t';
@@ -345,6 +361,16 @@ export class HudView {
     this.hpValueEl.textContent = '100';
     hpGroup.append(hpLabel, this.hpValueEl);
 
+    this.armorGroupEl = document.createElement('div');
+    this.armorGroupEl.className = 'hud-hp-group hud-armor-group hidden';
+    const armorLabel = document.createElement('span');
+    armorLabel.className = 'hud-hp-label';
+    armorLabel.textContent = '护甲';
+    this.armorValueEl = document.createElement('span');
+    this.armorValueEl.className = 'hud-armor-value tabular';
+    this.armorValueEl.textContent = '0';
+    this.armorGroupEl.append(armorLabel, this.armorValueEl);
+
     const badgeRight = document.createElement('div');
     badgeRight.style.display = 'flex';
     badgeRight.style.alignItems = 'center';
@@ -359,7 +385,7 @@ export class HudView {
     this.teamBadgeEl.textContent = 'CT';
 
     badgeRight.append(this.spawnProtEl, this.teamBadgeEl);
-    vitTop.append(hpGroup, badgeRight);
+    vitTop.append(hpGroup, this.armorGroupEl, badgeRight);
 
     const hpTrack = document.createElement('div');
     hpTrack.className = 'hud-hp-track';
@@ -382,6 +408,9 @@ export class HudView {
       { slot: 3, defaultLabel: '战术刀', hasCount: false },
       { slot: 4, defaultLabel: '高爆雷', hasCount: true },
       { slot: 5, defaultLabel: '闪光弹', hasCount: true },
+      { slot: 6, defaultLabel: '烟雾弹', hasCount: true },
+      { slot: 7, defaultLabel: '燃烧瓶', hasCount: true },
+      { slot: 8, defaultLabel: '诱饵弹', hasCount: true },
     ];
     for (const def of slotDefs) {
       const item = document.createElement('div');
@@ -557,8 +586,31 @@ export class HudView {
       e.stopPropagation();
     });
 
+    // Bomb / spectate overlays
+    this.bombStatusEl = document.createElement('div');
+    this.bombStatusEl.className = 'hud-bomb-status hidden';
+    this.bombStatusEl.dataset.testid = 'hud-bomb-status';
+
+    this.actionBarEl = document.createElement('div');
+    this.actionBarEl.className = 'hud-action-bar hidden';
+    this.actionLabelEl = document.createElement('span');
+    this.actionLabelEl.className = 'hud-action-label';
+    const actionTrack = document.createElement('div');
+    actionTrack.className = 'hud-action-track';
+    this.actionFillEl = document.createElement('div');
+    this.actionFillEl.className = 'hud-action-fill';
+    actionTrack.appendChild(this.actionFillEl);
+    this.actionBarEl.append(this.actionLabelEl, actionTrack);
+
+    this.spectateBadgeEl = document.createElement('div');
+    this.spectateBadgeEl.className = 'hud-spectate-badge hidden';
+    this.spectateBadgeEl.dataset.testid = 'hud-spectate-badge';
+
     // Assemble HUD Layer
     this.layer.append(
+      this.bombStatusEl,
+      this.actionBarEl,
+      this.spectateBadgeEl,
       this.hurtVignette,
       this.scopeEl,
       this.crosshairEl,
@@ -645,6 +697,32 @@ export class HudView {
     this.updatePointerLockBanner();
   }
 
+  /** Apply HUD customization: crosshair size/color/gap, HUD scale & opacity (Prompt 5). */
+  public applyAppearance(appearance: {
+    crosshairColor: string;
+    crosshairSize: number;
+    crosshairGap: number;
+    hudScale: number;
+    hudOpacity: number;
+  }): void {
+    this.customCrosshairGap = Math.max(0, appearance.crosshairGap);
+    const st = this.layer.style;
+    st.setProperty('--xhair-color', appearance.crosshairColor);
+    st.setProperty('--xhair-size', `${appearance.crosshairSize}px`);
+    st.setProperty('--xhair-thickness', `${Math.max(1, Math.round(appearance.crosshairSize / 5))}px`);
+    st.setProperty('--hud-scale', String(appearance.hudScale));
+    st.setProperty('--hud-opacity', String(appearance.hudOpacity));
+  }
+
+  public setSpectateBadge(text: string | null): void {
+    if (text) {
+      this.spectateBadgeEl.textContent = text;
+      this.spectateBadgeEl.classList.remove('hidden');
+    } else {
+      this.spectateBadgeEl.classList.add('hidden');
+    }
+  }
+
   public setMatchEnded(ended: boolean): void {
     this.matchEnded = ended;
     if (ended) {
@@ -674,6 +752,10 @@ export class HudView {
       item.el.remove();
     }
     this.killItems = [];
+    this.bombStatusEl.classList.add('hidden');
+    this.actionBarEl.classList.add('hidden');
+    this.spectateBadgeEl.classList.add('hidden');
+    this.moneyEl.classList.add('hidden');
   }
 
   public clearChat(): void {
@@ -731,8 +813,12 @@ export class HudView {
       }
 
       // Dynamic spread crosshair target
-      const spread = state.spread ?? WEAPONS[localPlayer.weaponId]?.baseSpread ?? 0.01;
-      this.targetSpreadGap = Math.max(4, Math.min(48, 4 + spread * 320));
+      const spread =
+        state.spread ?? getEffectiveWeapon(localPlayer.weaponId, this.lastMode).baseSpread ?? 0.01;
+      this.targetSpreadGap = Math.max(
+        0,
+        Math.min(48, this.customCrosshairGap + spread * 320),
+      );
 
       // Scope & crosshair visibility
       const showScope = localPlayer.alive && localPlayer.scoped && !this.matchEnded;
@@ -756,6 +842,44 @@ export class HudView {
       this.scopeEl.classList.add('hidden');
       this.crosshairEl.classList.add('hidden');
       this.deathBannerEl.classList.add('hidden');
+    }
+
+    this.updateBombHud(match, localPlayer);
+  }
+
+  private updateBombHud(match: MatchState | null, localPlayer: PlayerSnapshot | null): void {
+    const bomb: BombMatchInfo | undefined = match?.mode === 'bomb' ? match.bomb : undefined;
+    if (!bomb) {
+      this.moneyEl.classList.add('hidden');
+      this.bombStatusEl.classList.add('hidden');
+      this.actionBarEl.classList.add('hidden');
+      this.armorGroupEl.classList.add('hidden');
+      return;
+    }
+    const money = localPlayer?.money ?? 0;
+    this.moneyEl.classList.remove('hidden');
+    this.moneyEl.textContent = `$ ${money}`;
+
+    if (bomb.bombState === 'planted') {
+      this.bombStatusEl.classList.remove('hidden');
+      this.bombStatusEl.textContent = `炸弹已安放 · ${bomb.bombSite ?? ''} 点 · ${formatMatchTime(bomb.bombTimerSec)}`;
+    } else if (bomb.bombState === 'dropped') {
+      this.bombStatusEl.classList.remove('hidden');
+      this.bombStatusEl.textContent = '炸弹已掉落';
+    } else if (bomb.roundPhase === 'round_end' && bomb.roundWinner) {
+      this.bombStatusEl.classList.remove('hidden');
+      this.bombStatusEl.textContent = `${bomb.roundWinner === 'ct' ? 'CT' : 'T'} 赢得回合`;
+    } else {
+      this.bombStatusEl.classList.add('hidden');
+    }
+
+    if (localPlayer?.actionKind && (localPlayer.actionProgress ?? 0) > 0) {
+      this.actionBarEl.classList.remove('hidden');
+      this.actionLabelEl.textContent =
+        localPlayer.actionKind === 'plant' ? '安放炸弹中…' : '拆弹中…';
+      this.actionFillEl.style.width = `${Math.round((localPlayer.actionProgress ?? 0) * 100)}%`;
+    } else {
+      this.actionBarEl.classList.add('hidden');
     }
   }
 
@@ -975,6 +1099,34 @@ export class HudView {
     this.timerEl.textContent = formatMatchTime(match.timeRemainingSec);
     this.timerEl.classList.toggle('timer-urgent', match.timeRemainingSec > 0 && match.timeRemainingSec <= 30);
 
+    if (match.mode === 'bomb' && match.bomb) {
+      const b = match.bomb;
+      this.topLeftBox.className = 'hud-score-box score-ct';
+      this.topLeftLabel.textContent = 'CT 回合';
+      this.topLeftVal.className = 'hud-score-value team-text-ct tabular';
+      this.topLeftVal.textContent = String(match.scores.ct);
+
+      this.topRightBox.className = 'hud-score-box score-t';
+      this.topRightLabel.textContent = 'T 回合';
+      this.topRightVal.className = 'hud-score-value team-text-t tabular';
+      this.topRightVal.textContent = String(match.scores.t);
+
+      const phaseTimer = b.roundPhase === 'planted' ? b.bombTimerSec : b.phaseRemainingSec;
+      this.timerEl.textContent = formatMatchTime(phaseTimer);
+      this.timerEl.classList.toggle(
+        'timer-urgent',
+        b.roundPhase === 'planted' || (phaseTimer > 0 && phaseTimer <= 10),
+      );
+      const phaseNames: Record<string, string> = {
+        warmup: '热身',
+        buy: '购买阶段',
+        live: '回合进行中',
+        planted: '炸弹倒计时',
+        round_end: '回合结束',
+      };
+      this.matchMetaEl.textContent = `第 ${b.roundNumber} 回合 · ${phaseNames[b.roundPhase] ?? ''} · ${b.roundsToWin} 胜`;
+      return;
+    }
     if (match.mode === 'tdm') {
       this.topLeftBox.className = 'hud-score-box score-ct';
       this.topLeftLabel.textContent = 'CT 蓝方';
@@ -1023,19 +1175,42 @@ export class HudView {
     this.teamBadgeEl.textContent = teamShortLabel(player.team);
 
     this.spawnProtEl.classList.toggle('hidden', !(spawnProtected && player.alive));
+
+    if (typeof player.armor === 'number') {
+      this.armorGroupEl.classList.remove('hidden');
+      this.armorValueEl.textContent = String(Math.round(player.armor));
+    } else {
+      this.armorGroupEl.classList.add('hidden');
+    }
   }
 
-  private updateSlotLabels(): void {
+  private updateSlotLabels(player?: PlayerSnapshot): void {
     const slot1 = this.slotNameElements.get(1);
-    if (slot1) slot1.textContent = getWeaponShortLabel(this.currentLoadout.primary);
+    if (slot1) {
+      if (this.lastMode === 'bomb' && player && !player.hasPrimary) {
+        slot1.textContent = '主武器';
+      } else {
+        const primary = (this.lastMode === 'bomb' ? player?.primaryWeaponId : undefined) ?? this.currentLoadout.primary;
+        slot1.textContent = getWeaponShortLabel(primary);
+      }
+    }
     const slot2 = this.slotNameElements.get(2);
-    if (slot2) slot2.textContent = getWeaponShortLabel(this.currentLoadout.secondary);
+    if (slot2) {
+      const secondary =
+        (this.lastMode === 'bomb' ? player?.secondaryWeaponId : undefined) ?? this.currentLoadout.secondary;
+      slot2.textContent = getWeaponShortLabel(secondary);
+    }
+    const slot7 = this.slotNameElements.get(7);
+    if (slot7) {
+      const team = player?.team ?? 't';
+      slot7.textContent = getWeaponShortLabel(getWeaponBySlot(this.currentLoadout, 7, team));
+    }
   }
 
   private updateWeaponDock(player: PlayerSnapshot): void {
-    this.updateSlotLabels();
+    this.updateSlotLabels(player);
 
-    const wepDef = WEAPONS[player.weaponId];
+    const wepDef = getEffectiveWeapon(player.weaponId, this.lastMode);
     this.weaponNameEl.textContent = getWeaponDisplayName(player.weaponId);
 
     this.ammoMagEl.classList.remove('ammo-low', 'ammo-empty');
@@ -1044,7 +1219,7 @@ export class HudView {
       this.ammoSepEl.classList.add('hidden');
       this.ammoReserveEl.classList.add('hidden');
     } else if (wepDef.kind === 'grenade') {
-      const count = player.weaponId === 'he' ? (player.hasHe ? 1 : 0) : player.hasFlash ? 1 : 0;
+      const count = this.grenadeCountFor(player, player.weaponId) ? 1 : 0;
       this.ammoMagEl.textContent = String(count);
       if (count === 0) this.ammoMagEl.classList.add('ammo-empty');
       this.ammoSepEl.classList.add('hidden');
@@ -1072,16 +1247,42 @@ export class HudView {
       this.reloadWrapEl.classList.add('hidden');
     }
 
-    // 1-5 Slot strip
-    const heCountEl = this.slotCountElements.get(4);
-    if (heCountEl) heCountEl.textContent = player.hasHe ? '1' : '0';
-    const flashCountEl = this.slotCountElements.get(5);
-    if (flashCountEl) flashCountEl.textContent = player.hasFlash ? '1' : '0';
+    // 1-8 Slot strip
+    const slotGrenadeIds: Record<number, WeaponId> = {
+      4: 'he',
+      5: 'flash',
+      6: 'smoke',
+      7: player.team === 'ct' ? 'incendiary' : 'molotov',
+      8: 'decoy',
+    };
+    for (const slot of [4, 5, 6, 7, 8] as const) {
+      const countEl = this.slotCountElements.get(slot);
+      if (countEl) countEl.textContent = this.grenadeCountFor(player, slotGrenadeIds[slot]) ? '1' : '0';
+    }
 
     for (const [slot, el] of this.slotElements.entries()) {
       el.classList.toggle('active', player.activeSlot === slot);
-      const depleted = (slot === 4 && !player.hasHe) || (slot === 5 && !player.hasFlash);
+      const depleted = slot >= 4 && slot <= 8 ? !this.grenadeCountFor(player, slotGrenadeIds[slot]) : false;
       el.classList.toggle('depleted', depleted);
+    }
+  }
+
+  private grenadeCountFor(player: PlayerSnapshot, weaponId: WeaponId): boolean {
+    switch (weaponId) {
+      case 'he':
+        return player.hasHe;
+      case 'flash':
+        return player.hasFlash;
+      case 'smoke':
+        return Boolean(player.hasSmoke);
+      case 'molotov':
+        return Boolean(player.hasMolotov);
+      case 'incendiary':
+        return Boolean(player.hasIncendiary);
+      case 'decoy':
+        return Boolean(player.hasDecoy);
+      default:
+        return false;
     }
   }
 
@@ -1372,7 +1573,7 @@ export class HudView {
     ctx.fill();
 
     // Teammates (TDM only)
-    if (this.lastMode === 'tdm' && (this.lastLocalTeam === 'ct' || this.lastLocalTeam === 't')) {
+    if ((this.lastMode === 'tdm' || this.lastMode === 'bomb') && (this.lastLocalTeam === 'ct' || this.lastLocalTeam === 't')) {
       const mateColor = this.lastLocalTeam === 'ct' ? '#4ea8de' : '#f4a261';
       for (const p of this.lastPlayers) {
         if (!p.alive || p.id === this.localPlayerId || p.team !== this.lastLocalTeam) continue;

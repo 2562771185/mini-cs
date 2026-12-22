@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { Team } from '../../shared/protocol';
-import { WEAPONS, type WeaponId } from '../../shared/weapons';
+import { WEAPONS, getKnifeSkinById, getWeaponCategory, type WeaponCategory, type WeaponId } from '../../shared/weapons';
 
 export interface BuiltWeaponMesh {
   group: THREE.Group;
@@ -9,6 +9,15 @@ export interface BuiltWeaponMesh {
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
+}
+
+function weaponHash(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
 }
 
 function makePart(
@@ -32,7 +41,7 @@ function makePart(
  * and grip anchored near origin (0, 0, 0). Used by both first-person viewmodels and
  * third-person character models.
  */
-export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
+export function createWeaponMesh(weaponId: WeaponId, opts?: { knifeSkin?: string }): BuiltWeaponMesh {
   const group = new THREE.Group();
   group.name = `weapon_${weaponId}`;
 
@@ -252,6 +261,38 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
     }
 
     case 'knife': {
+      const skin = getKnifeSkinById(opts?.knifeSkin);
+      if (skin) {
+        const bladeMat = new THREE.MeshStandardMaterial({ color: skin.blade, roughness: 0.26, metalness: 0.58 });
+        const handleMat = new THREE.MeshStandardMaterial({ color: skin.handle, roughness: 0.62, metalness: 0.2 });
+        const accentMat = new THREE.MeshStandardMaterial({ color: skin.accent, roughness: 0.32, metalness: 0.45 });
+        const curved = skin.model === 'karambit';
+        const long =
+          skin.model === 'm9' ||
+          skin.model === 'bayonet' ||
+          skin.model === 'bowie' ||
+          skin.model === 'stiletto' ||
+          skin.model === 'kukri';
+        const dual = skin.model === 'shadow';
+        const bladeLen = long ? 0.2 : 0.145;
+        group.add(makePart(new THREE.CylinderGeometry(0.016, 0.019, 0.125, 8), handleMat, 0, -0.01, 0.0, Math.PI / 2 - 0.15));
+        group.add(makePart(new THREE.BoxGeometry(0.024, 0.062, 0.016), accentMat, 0, 0.004, -0.065));
+        group.add(makePart(new THREE.CylinderGeometry(0.018, 0.016, 0.018, 8), accentMat, 0, -0.02, 0.068, Math.PI / 2 - 0.15));
+        if (curved) {
+          group.add(makePart(new THREE.BoxGeometry(0.007, 0.034, 0.11), bladeMat, 0, 0.014, -0.12, -0.06, 0, 0));
+          group.add(makePart(new THREE.BoxGeometry(0.006, 0.026, 0.085), bladeMat, -0.018, 0.03, -0.2, -0.4, 0.25, 0));
+        } else {
+          group.add(makePart(new THREE.BoxGeometry(0.007, 0.034, bladeLen), bladeMat, 0, 0.014, -0.06 - bladeLen * 0.5, -0.05, 0, 0));
+          group.add(makePart(new THREE.BoxGeometry(0.006, 0.022, bladeLen * 0.4), bladeMat, 0, 0.025, -0.06 - bladeLen * 1.12, -0.3, 0, 0));
+        }
+        group.add(makePart(new THREE.BoxGeometry(0.009, 0.008, bladeLen * 0.8), accentMat, 0, 0.023, -0.06 - bladeLen * 0.45, -0.05, 0, 0));
+        if (dual) {
+          group.add(makePart(new THREE.BoxGeometry(0.007, 0.03, 0.115), bladeMat, 0.055, 0.014, -0.1, -0.05, 0, 0.35));
+          group.add(makePart(new THREE.CylinderGeometry(0.014, 0.016, 0.11, 8), handleMat, 0.045, -0.01, 0.01, Math.PI / 2 - 0.15));
+        }
+        muzzlePosition.set(0, 0.036, -0.28);
+        break;
+      }
       // Ergonomic dark combat handle
       group.add(makePart(new THREE.CylinderGeometry(0.016, 0.019, 0.125, 8), matteBlack, 0, -0.01, 0.0, Math.PI / 2 - 0.15));
       // Steel crossguard
@@ -303,6 +344,89 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
       muzzlePosition.set(0, 0.06, -0.05);
       break;
     }
+
+    default: {
+      const cat = getWeaponCategory(weaponId);
+      if (cat === 'grenade') {
+        const bodyColor =
+          weaponId === 'smoke'
+            ? '#7f8c8d'
+            : weaponId === 'molotov'
+              ? '#8a5a2b'
+              : weaponId === 'incendiary'
+                ? '#b4532a'
+                : '#4f5b66';
+        const bandColor =
+          weaponId === 'smoke'
+            ? '#e8edf0'
+            : weaponId === 'molotov'
+              ? '#c73b2c'
+              : weaponId === 'incendiary'
+                ? '#ffb347'
+                : '#d9c34a';
+        const bodyMat = new THREE.MeshStandardMaterial({
+          color: bodyColor,
+          roughness: 0.6,
+          metalness: weaponId === 'molotov' ? 0.02 : 0.25,
+        });
+        const bandMat = new THREE.MeshStandardMaterial({ color: bandColor, roughness: 0.5, metalness: 0.15 });
+        group.add(makePart(new THREE.CylinderGeometry(0.033, 0.033, 0.12, 12), bodyMat, 0, 0.005, 0));
+        group.add(makePart(new THREE.CylinderGeometry(0.0345, 0.0345, 0.028, 12), bandMat, 0, 0.015, 0));
+        group.add(makePart(new THREE.CylinderGeometry(0.014, 0.018, 0.024, 10), chrome, 0, 0.074, 0));
+        group.add(makePart(new THREE.BoxGeometry(0.012, 0.07, 0.01), darkSteel, 0.036, 0.036, 0, 0, 0, -0.14));
+        muzzlePosition.set(0, 0.06, -0.05);
+        break;
+      }
+      // Generic low-poly gun mesh by weapon class; proportions & colour vary per weapon id
+      const bodyMat =
+        cat === 'sniper'
+          ? olive
+          : cat === 'shotgun'
+            ? wood
+            : cat === 'lmg'
+              ? olive
+              : cat === 'pistol'
+                ? chrome
+                : cat === 'smg'
+                  ? gunmetal
+                  : weaponHash(weaponId) % 2 === 0
+                    ? darkSteel
+                    : matteBlack;
+      const isPistol = cat === 'pistol';
+      const bodyLen = isPistol ? 0.19 : cat === 'smg' ? 0.28 : cat === 'sniper' || cat === 'lmg' ? 0.38 : cat === 'shotgun' ? 0.32 : 0.34;
+      const barrelLen = isPistol ? 0.05 : cat === 'smg' ? 0.12 : cat === 'sniper' ? 0.45 : cat === 'shotgun' || cat === 'lmg' ? 0.32 : 0.25;
+      group.add(makePart(new THREE.BoxGeometry(0.045, isPistol ? 0.048 : 0.066, bodyLen), bodyMat, 0, 0.035, -0.07));
+      group.add(makePart(new THREE.BoxGeometry(0.034, 0.1, 0.042), matteBlack, 0, -0.048, isPistol ? 0.01 : 0.03, 0.24, 0, 0));
+      group.add(
+        makePart(
+          new THREE.CylinderGeometry(0.010, 0.010, barrelLen, 8),
+          darkSteel,
+          0,
+          0.045,
+          -bodyLen * 0.5 - 0.08 - barrelLen * 0.5,
+          Math.PI / 2,
+        ),
+      );
+      if (!isPistol) {
+        group.add(makePart(new THREE.BoxGeometry(0.042, 0.075, 0.18), cat === 'shotgun' || cat === 'lmg' ? wood : matteBlack, 0, 0.012, 0.14, 0.08, 0, 0));
+        if (cat !== 'shotgun') {
+          group.add(makePart(new THREE.BoxGeometry(0.032, 0.11, 0.055), matteBlack, 0, -0.055, -0.07, -0.15, 0, 0));
+        }
+      }
+      if (WEAPONS[weaponId]?.canScope) {
+        group.add(makePart(new THREE.CylinderGeometry(0.017, 0.017, 0.22, 10), matteBlack, 0, 0.1, -0.08, Math.PI / 2));
+        group.add(makePart(new THREE.CylinderGeometry(0.024, 0.024, 0.008, 10), scopeLens, 0, 0.1, -0.19, Math.PI / 2));
+      }
+      if (cat === 'shotgun') {
+        group.add(makePart(new THREE.BoxGeometry(0.04, 0.036, 0.12), wood, 0, 0.02, -0.22));
+      }
+      if (cat === 'lmg') {
+        group.add(makePart(new THREE.BoxGeometry(0.075, 0.1, 0.12), olive, 0, -0.03, -0.05));
+        group.add(makePart(new THREE.CylinderGeometry(0.007, 0.007, 0.2, 6), matteBlack, -0.022, -0.02, -0.34, Math.PI / 2));
+      }
+      muzzlePosition.set(0, 0.045, -bodyLen * 0.5 - 0.08 - barrelLen);
+      break;
+    }
   }
 
   return { group, muzzlePosition };
@@ -337,7 +461,7 @@ interface WeaponPose {
   rightHandTarget: THREE.Vector3;
 }
 
-const WEAPON_POSES: Record<WeaponId, WeaponPose> = {
+const WEAPON_POSES: Partial<Record<WeaponId, WeaponPose>> = {
   ak47: {
     pos: new THREE.Vector3(0.22, -0.22, -0.45),
     rot: new THREE.Euler(0.01, 0.045, 0),
@@ -388,6 +512,61 @@ const WEAPON_POSES: Record<WeaponId, WeaponPose> = {
   },
 };
 
+const CATEGORY_POSES: Record<WeaponCategory, WeaponPose> = {
+  pistol: {
+    pos: new THREE.Vector3(0.195, -0.205, -0.41),
+    rot: new THREE.Euler(0.02, 0.055, 0),
+    leftHandTarget: new THREE.Vector3(-0.02, -0.062, 0.005),
+    rightHandTarget: new THREE.Vector3(0.008, -0.048, 0.01),
+  },
+  smg: {
+    pos: new THREE.Vector3(0.21, -0.215, -0.43),
+    rot: new THREE.Euler(0.015, 0.05, 0),
+    leftHandTarget: new THREE.Vector3(-0.01, -0.03, -0.2),
+    rightHandTarget: new THREE.Vector3(0.005, -0.052, 0.03),
+  },
+  rifle: {
+    pos: new THREE.Vector3(0.22, -0.22, -0.45),
+    rot: new THREE.Euler(0.01, 0.045, 0),
+    leftHandTarget: new THREE.Vector3(-0.01, -0.005, -0.27),
+    rightHandTarget: new THREE.Vector3(0.005, -0.055, 0.03),
+  },
+  sniper: {
+    pos: new THREE.Vector3(0.23, -0.23, -0.48),
+    rot: new THREE.Euler(0.01, 0.04, 0),
+    leftHandTarget: new THREE.Vector3(-0.01, -0.012, -0.32),
+    rightHandTarget: new THREE.Vector3(0.005, -0.052, 0.035),
+  },
+  shotgun: {
+    pos: new THREE.Vector3(0.22, -0.22, -0.46),
+    rot: new THREE.Euler(0.01, 0.045, 0),
+    leftHandTarget: new THREE.Vector3(-0.01, -0.02, -0.24),
+    rightHandTarget: new THREE.Vector3(0.005, -0.055, 0.03),
+  },
+  lmg: {
+    pos: new THREE.Vector3(0.23, -0.235, -0.47),
+    rot: new THREE.Euler(0.01, 0.04, 0),
+    leftHandTarget: new THREE.Vector3(-0.01, -0.03, -0.22),
+    rightHandTarget: new THREE.Vector3(0.005, -0.055, 0.03),
+  },
+  knife: {
+    pos: new THREE.Vector3(0.24, -0.22, -0.38),
+    rot: new THREE.Euler(0.18, 0.34, 0.18),
+    leftHandTarget: null,
+    rightHandTarget: new THREE.Vector3(0.0, -0.012, 0.005),
+  },
+  grenade: {
+    pos: new THREE.Vector3(0.21, -0.2, -0.36),
+    rot: new THREE.Euler(0.08, -0.18, 0.08),
+    leftHandTarget: null,
+    rightHandTarget: new THREE.Vector3(0.0, -0.02, 0.02),
+  },
+};
+
+function getWeaponPose(weaponId: WeaponId): WeaponPose {
+  return WEAPON_POSES[weaponId] ?? CATEGORY_POSES[getWeaponCategory(weaponId)];
+}
+
 interface TeamArmPalette {
   sleeve: string;
   glove: string;
@@ -425,8 +604,10 @@ export class ViewmodelController {
   private readonly keyLight: THREE.DirectionalLight;
   private readonly hemiLight: THREE.HemisphereLight;
 
-  private readonly weaponCache = new Map<WeaponId, BuiltWeaponMesh>();
+  private readonly weaponCache = new Map<string, BuiltWeaponMesh>();
   private activeWeaponId: WeaponId | null = null;
+  private activeWeaponKey = '';
+  private currentKnifeSkin = 'default';
   private activeTeam: Team | null = null;
   private visible = true;
 
@@ -577,22 +758,26 @@ export class ViewmodelController {
     this.muzzleLight.intensity = 0;
   }
 
-  private ensureWeapon(weaponId: WeaponId): void {
-    if (this.activeWeaponId === weaponId) return;
+  private ensureWeapon(weaponId: WeaponId, knifeSkin?: string): void {
+    const skin = knifeSkin ?? this.currentKnifeSkin;
+    const cacheKey = weaponId === 'knife' ? `knife:${skin}` : weaponId;
+    if (this.activeWeaponId === weaponId && this.activeWeaponKey === cacheKey) return;
+    if (weaponId !== 'knife') this.currentKnifeSkin = skin;
 
     for (const built of this.weaponCache.values()) {
       built.group.visible = false;
     }
 
-    let built = this.weaponCache.get(weaponId);
+    let built = this.weaponCache.get(cacheKey);
     if (!built) {
-      built = createWeaponMesh(weaponId);
-      this.weaponCache.set(weaponId, built);
+      built = createWeaponMesh(weaponId, { knifeSkin: skin });
+      this.weaponCache.set(cacheKey, built);
       this.weaponAnchor.add(built.group);
     }
 
     built.group.visible = true;
     this.activeWeaponId = weaponId;
+    this.activeWeaponKey = cacheKey;
 
     // Reset equip animation
     this.equipDuration = Math.max(0.24, WEAPONS[weaponId].deployTimeSec * 0.62);
@@ -607,7 +792,7 @@ export class ViewmodelController {
     this.muzzleFlashGroup.visible = false;
     this.muzzleLight.intensity = 0;
 
-    const pose = WEAPON_POSES[weaponId];
+    const pose = getWeaponPose(weaponId);
     this.rigRoot.position.copy(pose.pos);
     this.rigRoot.rotation.copy(pose.rot);
 
@@ -644,20 +829,21 @@ export class ViewmodelController {
   }
 
   triggerFire(weaponId: WeaponId): void {
-    this.ensureWeapon(weaponId);
+    this.ensureWeapon(weaponId, this.currentKnifeSkin);
+    const fireCat = getWeaponCategory(weaponId);
 
     if (weaponId === 'knife') {
       this.slashTimer = 0.3;
       return;
     }
 
-    if (weaponId === 'he' || weaponId === 'flash') {
+    if (fireCat === 'grenade') {
       this.throwTimer = 0.34;
       return;
     }
 
-    const isSuppressed = weaponId === 'm4a1' || weaponId === 'usp';
-    const isHeavy = weaponId === 'awp' || weaponId === 'deagle';
+    const isSuppressed = weaponId === 'm4a1' || weaponId === 'usp' || weaponId === 'mp5sd';
+    const isHeavy = fireCat === 'sniper' || weaponId === 'deagle';
 
     if (weaponId === 'awp') {
       this.recoilZ = Math.min(0.14, this.recoilZ + 0.12);
@@ -676,16 +862,29 @@ export class ViewmodelController {
       this.recoilZ = Math.min(0.07, this.recoilZ + 0.036);
       this.recoilPitch = Math.min(0.14, this.recoilPitch + 0.068);
       this.recoilRoll = (Math.random() - 0.5) * 0.045;
+    } else if (fireCat === 'sniper') {
+      this.recoilZ = Math.min(0.13, this.recoilZ + 0.1);
+      this.recoilPitch = Math.min(0.3, this.recoilPitch + 0.22);
+      this.recoilRoll = (Math.random() - 0.5) * 0.12;
+      if (!WEAPONS[weaponId]?.automatic) this.boltCycleTimer = 0.72;
+    } else if (fireCat === 'shotgun' || fireCat === 'lmg') {
+      this.recoilZ = Math.min(0.1, this.recoilZ + 0.06);
+      this.recoilPitch = Math.min(0.24, this.recoilPitch + 0.14);
+      this.recoilRoll = (Math.random() - 0.5) * 0.08;
+    } else if (fireCat === 'pistol') {
+      this.recoilZ = Math.min(0.085, this.recoilZ + 0.05);
+      this.recoilPitch = Math.min(0.22, this.recoilPitch + 0.12);
+      this.recoilRoll = (Math.random() - 0.5) * 0.05;
     } else {
-      // usp
+      // SMG / other automatic
       this.recoilZ = Math.min(0.065, this.recoilZ + 0.04);
-      this.recoilPitch = Math.min(0.15, this.recoilPitch + 0.085);
-      this.recoilRoll = (Math.random() - 0.5) * 0.04;
+      this.recoilPitch = Math.min(0.16, this.recoilPitch + 0.085);
+      this.recoilRoll = (Math.random() - 0.5) * 0.045;
     }
 
     // Muzzle flash
     this.muzzleFlashTimer = isHeavy ? 0.065 : isSuppressed ? 0.032 : 0.048;
-    const scale = weaponId === 'awp' ? 1.55 : weaponId === 'deagle' ? 1.15 : isSuppressed ? 0.42 : 0.95;
+    const scale = fireCat === 'sniper' ? 1.55 : fireCat === 'pistol' ? 1.1 : fireCat === 'shotgun' || fireCat === 'lmg' ? 1.2 : isSuppressed ? 0.42 : 0.95;
     this.muzzleFlashGroup.scale.setScalar(scale * (0.85 + Math.random() * 0.3));
     this.muzzleFlashGroup.rotation.z = Math.random() * Math.PI * 2;
     this.flashFinMat.color.set(isSuppressed ? '#9fd4ff' : '#ff9824');
@@ -705,13 +904,15 @@ export class ViewmodelController {
     reloadProgress: number,
     alive: boolean,
     dt: number,
+    knifeSkin?: string,
   ): void {
     const safeDt = clamp(dt, 0, 0.1);
     this.visible = alive && !scoped;
     this.rigRoot.visible = this.visible;
 
+    this.currentKnifeSkin = knifeSkin ?? 'default';
     this.ensureTeam(team);
-    this.ensureWeapon(weaponId);
+    this.ensureWeapon(weaponId, knifeSkin);
 
     // Advance timers
     this.idleTime += safeDt;

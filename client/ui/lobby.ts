@@ -57,7 +57,7 @@ export interface WeaponStatBars {
 const STORAGE_NICKNAME_KEY = 'minics_nickname';
 const STORAGE_LOADOUT_KEY = 'minics_loadout';
 
-const WEAPON_DISPLAY_NAMES: Record<WeaponId, string> = {
+const WEAPON_DISPLAY_NAMES: Partial<Record<WeaponId, string>> = {
   ak47: 'AK-47',
   m4a1: 'M4A1-S',
   awp: 'AWP',
@@ -66,9 +66,13 @@ const WEAPON_DISPLAY_NAMES: Record<WeaponId, string> = {
   knife: '战术刀',
   he: '高爆雷',
   flash: '闪光弹',
+  smoke: '烟雾弹',
+  molotov: '燃烧瓶',
+  incendiary: '燃烧弹',
+  decoy: '诱饵弹',
 };
 
-const WEAPON_SHORT_LABELS: Record<WeaponId, string> = {
+const WEAPON_SHORT_LABELS: Partial<Record<WeaponId, string>> = {
   ak47: 'AK-47',
   m4a1: 'M4A1-S',
   awp: 'AWP',
@@ -77,14 +81,47 @@ const WEAPON_SHORT_LABELS: Record<WeaponId, string> = {
   knife: '战术刀',
   he: '高爆雷',
   flash: '闪光弹',
+  smoke: '烟雾弹',
+  molotov: '燃烧瓶',
+  incendiary: '燃烧弹',
+  decoy: '诱饵弹',
 };
 
-const WEAPON_ROLE_TAGS: Record<PrimaryWeaponId | SecondaryWeaponId, string> = {
+const WEAPON_ROLE_TAGS: Partial<Record<PrimaryWeaponId | SecondaryWeaponId, string>> = {
   ak47: '30发 · 步枪',
   m4a1: '30发 · 消音',
   awp: '5发 · 狙击',
   usp: '12发 · 消音',
   deagle: '7发 · 重型',
+  glock18: '20发 · 手枪',
+  p2000: '13发 · 手枪',
+  dual_berettas: '30发 · 双持',
+  p250: '13发 · 手枪',
+  five_seven: '20发 · 手枪',
+  tec9: '24发 · 手枪',
+  cz75: '12发 · 全自动',
+  r8_revolver: '8发 · 左轮',
+  mp9: '30发 · 冲锋枪',
+  mac10: '30发 · 冲锋枪',
+  mp7: '30发 · 冲锋枪',
+  mp5sd: '30发 · 消音',
+  ump45: '25发 · 冲锋枪',
+  p90: '50发 · 冲锋枪',
+  bizon: '64发 · 冲锋枪',
+  m4a4: '30发 · 步枪',
+  galil: '35发 · 步枪',
+  famas: '25发 · 步枪',
+  sg553: '30发 · 步枪',
+  aug: '30发 · 步枪',
+  ssg08: '10发 · 狙击',
+  g3sg1: '20发 · 连狙',
+  scar20: '20发 · 连狙',
+  nova: '8发 · 霰弹枪',
+  xm1014: '7发 · 霰弹枪',
+  mag7: '5发 · 霰弹枪',
+  sawedoff: '7发 · 霰弹枪',
+  m249: '100发 · 机枪',
+  negev: '150发 · 机枪',
 };
 
 const CONTROLS_LEGEND: ReadonlyArray<{ key: string; desc: string }> = [
@@ -95,8 +132,8 @@ const CONTROLS_LEGEND: ReadonlyArray<{ key: string; desc: string }> = [
   { key: '左键', desc: '射击' },
   { key: '右键', desc: 'AWP开镜' },
   { key: 'R', desc: '换弹' },
-  { key: '1-5', desc: '切枪/投掷物' },
-  { key: 'B', desc: '换装备' },
+  { key: '1-8', desc: '切枪 / 刀 / 投掷物' },
+  { key: 'B', desc: '购买菜单 / 换装备' },
   { key: 'Tab', desc: '记分板' },
   { key: 'T', desc: '聊天' },
   { key: 'Esc', desc: '菜单/设置' },
@@ -108,7 +145,7 @@ const TOUCH_CONTROLS_LEGEND: ReadonlyArray<{ key: string; desc: string }> = [
   { key: '右开火', desc: '按住拖动边射边瞄' },
   { key: '左开火', desc: '三/四指左侧开火' },
   { key: '弧形键', desc: '开镜 / 换弹 / 跳 / 蹲' },
-  { key: '武器栏', desc: '点按 1-5 切枪投雷' },
+  { key: '武器栏', desc: '点按 1-8 切枪/刀/投雷' },
   { key: '顶部栏', desc: '菜单 / 战绩 / 聊天 / 全屏' },
   { key: '横屏', desc: '推荐横屏游玩最佳手感' },
 ];
@@ -124,6 +161,7 @@ export function getWeaponShortLabel(id: WeaponId): string {
 const MAP_SHORT_NAMES: Record<MapId, string> = {
   mini_dust2: '迷你沙漠',
   mini_warehouse: '迷你仓库',
+  dust2_bomb: '炙热沙城 II',
 };
 
 export function getMapShortName(mapId: MapId): string {
@@ -206,7 +244,7 @@ export function createWeaponCardElement(
 
   const tagEl = document.createElement('span');
   tagEl.className = 'weapon-card-tag';
-  tagEl.textContent = WEAPON_ROLE_TAGS[weaponId];
+  tagEl.textContent = WEAPON_ROLE_TAGS[weaponId] ?? `${WEAPONS[weaponId].magSize}发 · ${WEAPONS[weaponId].name}`;
 
   top.append(nameEl, tagEl);
 
@@ -559,6 +597,7 @@ export class LobbyView {
     this.addOptions(this.createModeSelect, [
       { value: 'tdm', label: '团队死斗 (TDM)' },
       { value: 'ffa', label: '个人混战 (FFA)' },
+      { value: 'bomb', label: '爆破模式 (Bomb 5v5)' },
     ]);
     modeField.appendChild(this.createModeSelect);
 
@@ -654,6 +693,10 @@ export class LobbyView {
         this.createScoreSelect.value = '25';
       } else if (this.createModeSelect.value === 'tdm' && this.createScoreSelect.value === '25') {
         this.createScoreSelect.value = '30';
+      }
+      if (this.createModeSelect.value === 'bomb') {
+        this.createMapSelect.value = 'dust2_bomb';
+        this.updateMapDescHint();
       }
     });
     this.createDrawer.addEventListener('submit', (e) => {
@@ -821,9 +864,8 @@ export class LobbyView {
     const playerName = this.getNickname();
     const mapId = this.createMapSelect.value as MapId;
     const mode = this.createModeSelect.value as GameMode;
-    const roomName =
-      this.createNameInput.value.trim().slice(0, 32) ||
-      `${getMapShortName(mapId)} ${mode === 'tdm' ? '团队死斗' : '个人混战'}`;
+    const modeName = mode === 'tdm' ? '团队死斗' : mode === 'bomb' ? '爆破模式' : '个人混战';
+    const roomName = this.createNameInput.value.trim().slice(0, 32) || `${getMapShortName(mapId)} ${modeName}`;
     const maxPlayers = Math.max(2, Math.min(16, Number(this.createMaxSelect.value) || 12));
     const scoreLimit = Math.max(5, Number(this.createScoreSelect.value) || 30);
     const timeLimitSec = Math.max(60, Number(this.createTimeSelect.value) || 600);
@@ -936,8 +978,14 @@ export class LobbyView {
 
       const tdMode = document.createElement('td');
       const modeBadge = document.createElement('span');
-      modeBadge.className = room.mode === 'tdm' ? 'mc-badge mc-badge-tdm' : 'mc-badge mc-badge-ffa';
-      modeBadge.textContent = room.mode === 'tdm' ? '团队死斗 TDM' : '个人混战 FFA';
+      modeBadge.className =
+        room.mode === 'tdm'
+          ? 'mc-badge mc-badge-tdm'
+          : room.mode === 'bomb'
+            ? 'mc-badge mc-badge-bomb'
+            : 'mc-badge mc-badge-ffa';
+      modeBadge.textContent =
+        room.mode === 'tdm' ? '团队死斗 TDM' : room.mode === 'bomb' ? '爆破模式 BOMB' : '个人混战 FFA';
       tdMode.appendChild(modeBadge);
 
       const tdMap = document.createElement('td');
@@ -967,7 +1015,7 @@ export class LobbyView {
         });
       };
 
-      if (room.mode === 'tdm') {
+      if (room.mode === 'tdm' || room.mode === 'bomb') {
         const ctBtn = document.createElement('button');
         ctBtn.type = 'button';
         ctBtn.className = 'mc-btn mc-btn-sm mc-btn-ct';

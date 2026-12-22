@@ -189,6 +189,18 @@ function parseClientMessage(raw: string): ClientMessage | null {
       if (typeof parsed.text !== 'string') return null;
       return { type: 'chat', text: parsed.text };
 
+    case 'buy':
+      if (typeof parsed.item !== 'string') return null;
+      return { type: 'buy', item: parsed.item };
+
+    case 'debug_set':
+      if (typeof parsed.weaponId !== 'string') return null;
+      for (const key of ['damage', 'fireRateRpm', 'headshotMultiplier', 'reloadTimeSec', 'magSize']) {
+        const value = parsed[key];
+        if (value !== undefined && !isFiniteNumber(value)) return null;
+      }
+      return parsed as unknown as ClientMessage;
+
     case 'ping':
       if (!isFiniteNumber(parsed.clientTime)) return null;
       return { type: 'ping', clientTime: parsed.clientTime };

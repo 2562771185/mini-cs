@@ -9,6 +9,7 @@ export interface TouchControlsCallbacks {
   onOpenMenu?: () => void;
   onToggleScoreboard?: (visible: boolean) => void;
   onOpenChat?: () => void;
+  onInteractChange?: (active: boolean) => void;
 }
 
 const JOYSTICK_MAX_RADIUS = 46;
@@ -39,6 +40,7 @@ export class TouchControlsOverlay {
   private readonly reloadBtn: HTMLButtonElement;
   private readonly jumpBtn: HTMLButtonElement;
   private readonly crouchBtn: HTMLButtonElement;
+  private readonly interactBtn: HTMLButtonElement;
   private readonly topActionsEl: HTMLDivElement;
   private readonly scoreboardBtn: HTMLButtonElement;
   private readonly fullscreenBtn: HTMLButtonElement;
@@ -75,6 +77,8 @@ export class TouchControlsOverlay {
   private currentlyJumping = false;
   private moveActive = false;
   private crouchActive = false;
+  private interactTouchId: number | null = null;
+  private interactActive = false;
 
   private readonly onWindowResizeOrOrient = (): void => {
     this.updatePortraitHint();
@@ -195,6 +199,12 @@ export class TouchControlsOverlay {
     this.crouchBtn.dataset.testid = 'touch-crouch-btn';
     this.crouchBtn.textContent = '蹲下';
 
+    this.interactBtn = document.createElement('button');
+    this.interactBtn.type = 'button';
+    this.interactBtn.className = 'touch-btn touch-action-btn touch-interact-btn';
+    this.interactBtn.dataset.testid = 'touch-interact-btn';
+    this.interactBtn.textContent = '互动';
+
     this.combatWrap.append(
       this.lookZone,
       this.joystickZone,
@@ -204,6 +214,7 @@ export class TouchControlsOverlay {
       this.reloadBtn,
       this.jumpBtn,
       this.crouchBtn,
+      this.interactBtn,
     );
 
     this.layer.append(this.combatWrap, this.topActionsEl);
@@ -345,6 +356,12 @@ export class TouchControlsOverlay {
     }
     if (wasJumping) {
       this.callbacks.onJumpChange?.(false);
+    }
+    this.interactTouchId = null;
+    if (this.interactActive) {
+      this.interactActive = false;
+      this.interactBtn.classList.remove('pressed');
+      this.callbacks.onInteractChange?.(false);
     }
   }
 
@@ -692,6 +709,39 @@ export class TouchControlsOverlay {
       this.setCrouchActive(!this.crouchActive);
       this.callbacks.onCrouchToggle?.();
     });
+
+    // --- 7. Hold-to-interact (plant / defuse in bomb mode) ---
+    const syncInteract = (): void => {
+      const next = this.interactTouchId !== null;
+      if (next !== this.interactActive) {
+        this.interactActive = next;
+        this.interactBtn.classList.toggle('pressed', next);
+        this.callbacks.onInteractChange?.(next);
+      }
+    };
+    this.interactBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        this.lastTouchEventMs = performance.now();
+        const touch = e.changedTouches[0];
+        if (!touch) return;
+        this.interactTouchId = touch.identifier;
+        syncInteract();
+      },
+      { passive: false },
+    );
+    const endInteract = (e: TouchEvent): void => {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      if (this.interactTouchId !== null && findTouchById(e.changedTouches, this.interactTouchId)) {
+        this.interactTouchId = null;
+        syncInteract();
+      }
+    };
+    this.interactBtn.addEventListener('touchend', endInteract, { passive: false });
+    this.interactBtn.addEventListener('touchcancel', endInteract, { passive: false });
   }
 
   private updateJoystickFromPoint(clientX: number, clientY: number): void {

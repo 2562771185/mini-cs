@@ -22,6 +22,7 @@ export interface ControlsCallbacks {
   onScopeChange?: (scoped: boolean) => void;
   onSlotSelected?: (slot: WeaponSlot) => void;
   onTouchCrouchChange?: (crouched: boolean) => void;
+  onToggleDebugPanel?: () => void;
 }
 
 function isEditableElement(el: Element | null): boolean {
@@ -68,6 +69,7 @@ export class ControlsManager {
   private touchFiring = false;
   private touchJumping = false;
   private touchCrouched = false;
+  private touchInteract = false;
 
   private activeSlot: WeaponSlot = 1;
   private previousSlot: WeaponSlot = 2;
@@ -204,6 +206,11 @@ export class ControlsManager {
     this.requestSlotSwitch(slot);
   }
 
+  /** Hold-to-interact (plant / defuse) from touch UI. */
+  setTouchInteract(active: boolean): void {
+    this.touchInteract = Boolean(active);
+  }
+
   /** Reset all continuous and buffered touch inputs (joystick, fire, jump, crouch). */
   resetTouchInputs(): void {
     this.touchForward = 0;
@@ -213,6 +220,7 @@ export class ControlsManager {
     this.bufferedTouchFire = false;
     this.touchJumping = false;
     this.bufferedTouchJump = false;
+    this.touchInteract = false;
     this.setTouchCrouch(false);
   }
 
@@ -359,6 +367,7 @@ export class ControlsManager {
     let fire = false;
     let reload = false;
     let switchSlot: WeaponSlot | 0 = 0;
+    let interact = false;
 
     if (canControl) {
       if (canControlDesktop) {
@@ -380,6 +389,9 @@ export class ControlsManager {
         if (this.mouseLeftDown) {
           fire = true;
         }
+        if (this.keys.has('KeyE')) {
+          interact = true;
+        }
       }
 
       if (canControlTouch) {
@@ -389,6 +401,7 @@ export class ControlsManager {
         if (this.touchCrouched) crouch = true;
         if (this.touchWalk) walk = true;
         if (this.touchFiring || this.bufferedTouchFire) fire = true;
+        if (this.touchInteract) interact = true;
       }
 
       if (this.bufferedFireClick) fire = true;
@@ -416,6 +429,7 @@ export class ControlsManager {
       scope: this.scoped && this.currentWeaponCanScope,
       reload,
       switchSlot,
+      interact,
     };
   }
 
@@ -492,7 +506,7 @@ export class ControlsManager {
     if (!this.gameplayActive || !this.pointerLocked || this.uiOverlayOpen) return;
     if (Math.abs(e.deltaY) < 4) return;
     const dir = e.deltaY > 0 ? 1 : -1;
-    const nextIdx = ((((this.activeSlot - 1 + dir) % 5) + 5) % 5) + 1;
+    const nextIdx = ((((this.activeSlot - 1 + dir) % 8) + 8) % 8) + 1;
     this.requestSlotSwitch(nextIdx as WeaponSlot);
   };
 
@@ -537,6 +551,17 @@ export class ControlsManager {
         this.exitPointerLock();
       }
       this.callbacks.onToggleLoadout?.();
+      return;
+    }
+
+    // Debug panel (F3)
+    if (e.code === 'F3' && !e.repeat) {
+      e.preventDefault();
+      this.releaseAllInputs();
+      if (this.pointerLocked) {
+        this.exitPointerLock();
+      }
+      this.callbacks.onToggleDebugPanel?.();
       return;
     }
 
@@ -589,6 +614,15 @@ export class ControlsManager {
         break;
       case 'Digit5':
         this.requestSlotSwitch(5);
+        break;
+      case 'Digit6':
+        this.requestSlotSwitch(6);
+        break;
+      case 'Digit7':
+        this.requestSlotSwitch(7);
+        break;
+      case 'Digit8':
+        this.requestSlotSwitch(8);
         break;
       case 'KeyQ':
         this.requestSlotSwitch(this.previousSlot);

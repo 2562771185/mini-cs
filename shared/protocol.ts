@@ -8,8 +8,33 @@ import type {
 } from './weapons';
 
 export type Team = 'ct' | 't' | 'ffa';
-export type GameMode = 'tdm' | 'ffa';
+export type GameMode = 'tdm' | 'ffa' | 'bomb';
 export type MatchPhase = 'lobby' | 'playing' | 'ended';
+
+export type BombRoundPhase = 'warmup' | 'buy' | 'live' | 'planted' | 'round_end';
+export type BombCarrierState = 'none' | 'carried' | 'dropped' | 'planted' | 'defused' | 'exploded';
+export type BombRoundEndReason =
+  | 'elimination'
+  | 'bomb_exploded'
+  | 'bomb_defused'
+  | 'time_expired'
+  | null;
+
+export interface BombMatchInfo {
+  roundNumber: number;
+  roundPhase: BombRoundPhase;
+  /** Seconds remaining in the current phase (buy/live/bomb/round_end). */
+  phaseRemainingSec: number;
+  /** Seconds remaining on the planted bomb fuse (0 when not planted). */
+  bombTimerSec: number;
+  bombState: BombCarrierState;
+  bombSite: 'A' | 'B' | null;
+  bombPos: { x: number; y: number; z: number } | null;
+  roundWinner: Team | null;
+  roundEndReason: BombRoundEndReason;
+  roundsToWin: number;
+  lossStreak: { ct: number; t: number };
+}
 
 export interface Loadout {
   primary: PrimaryWeaponId;
@@ -35,8 +60,10 @@ export interface InputPacket {
   fire: boolean;
   scope: boolean;
   reload: boolean;
-  /** 0 = no switch, 1..5 = switch to weapon slot. */
+  /** 0 = no switch, 1..8 = switch to weapon slot (1-2 guns, 3 knife, 4-8 grenades). */
   switchSlot: WeaponSlot | 0;
+  /** Bomb mode: hold interact (E) to plant / defuse / pick up. */
+  interact?: boolean;
 }
 
 export interface RoomSummary {
@@ -80,6 +107,8 @@ export interface MatchState {
   winner: Team | 'draw' | null;
   winnerPlayerId: string | null;
   winnerPlayerName: string | null;
+  /** Present only in bomb mode. */
+  bomb?: BombMatchInfo;
 }
 
 export interface PlayerSnapshot {
@@ -108,10 +137,28 @@ export interface PlayerSnapshot {
   scoped: boolean;
   hasHe: boolean;
   hasFlash: boolean;
+  hasSmoke?: boolean;
+  hasMolotov?: boolean;
+  hasIncendiary?: boolean;
+  hasDecoy?: boolean;
+  /** Equipped knife skin id (default = standard combat knife). */
+  knifeSkin?: string;
+  /** Currently owned primary/secondary weapon ids (bomb mode buy menu / HUD). */
+  primaryWeaponId?: WeaponId;
+  secondaryWeaponId?: WeaponId;
   flashBlindSec: number;
   kills: number;
   deaths: number;
   lastProcessedInputSeq: number;
+  /** Bomb mode economy / equipment (optional for backwards compatibility). */
+  money?: number;
+  armor?: number;
+  hasPrimary?: boolean;
+  hasDefuseKit?: boolean;
+  hasBomb?: boolean;
+  /** 0..1 progress of a held plant/defuse action. */
+  actionProgress?: number;
+  actionKind?: 'plant' | 'defuse' | null;
 }
 
 export interface GrenadeSnapshot {
@@ -138,6 +185,11 @@ export type GameEvent =
       hitSurface: boolean;
       hitPlayerId: string | null;
       headshot: boolean;
+      /** Recoil kick applied for the local shooter (degrees converted to radians by server). */
+      recoilPitch?: number;
+      recoilYaw?: number;
+      hitPart?: string | null;
+      penetrated?: boolean;
     }
   | {
       kind: 'hit';
@@ -204,6 +256,47 @@ export type GameEvent =
       winner: Team | 'draw' | null;
       winnerPlayerId: string | null;
       winnerPlayerName: string | null;
+    }
+  | {
+      kind: 'round_start';
+      roundNumber: number;
+      scores: { ct: number; t: number };
+    }
+  | {
+      kind: 'round_end';
+      roundNumber: number;
+      winner: Team;
+      reason: Exclude<BombRoundEndReason, null>;
+      scores: { ct: number; t: number };
+    }
+  | {
+      kind: 'bomb_planted';
+      playerId: string;
+      site: 'A' | 'B';
+      pos: Vec3;
+    }
+  | {
+      kind: 'bomb_defused';
+      playerId: string;
+      pos: Vec3;
+    }
+  | {
+      kind: 'bomb_exploded';
+      pos: Vec3;
+      radius: number;
+    }
+  | {
+      kind: 'bomb_dropped';
+      pos: Vec3;
+    }
+  | {
+      kind: 'bomb_pickup';
+      playerId: string;
+    }
+  | {
+      kind: 'buy';
+      playerId: string;
+      item: string;
     };
 
 export type ClientMessage =
@@ -261,6 +354,19 @@ export type ClientMessage =
   | {
       type: 'chat';
       text: string;
+    }
+  | {
+      type: 'buy';
+      item: string;
+    }
+  | {
+      type: 'debug_set';
+      weaponId: string;
+      damage?: number;
+      fireRateRpm?: number;
+      headshotMultiplier?: number;
+      reloadTimeSec?: number;
+      magSize?: number;
     }
   | {
       type: 'ping';

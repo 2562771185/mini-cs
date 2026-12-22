@@ -1,4 +1,4 @@
-import type { WeaponId } from '../shared/weapons';
+import { WEAPONS, type WeaponId } from '../shared/weapons';
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -200,7 +200,7 @@ export class AudioManager {
   }
 
   playShot(weaponId: WeaponId, distance?: number): void {
-    if (weaponId === 'he' || weaponId === 'flash') {
+    if (WEAPONS[weaponId]?.kind === 'grenade') {
       this.playGrenadeThrow();
       return;
     }
@@ -209,8 +209,10 @@ export class AudioManager {
     if (!env) return;
     const { ctx, out, noise } = env;
 
-    const maxRange = weaponId === 'awp' ? 85 : weaponId === 'knife' ? 14 : weaponId === 'usp' || weaponId === 'm4a1' ? 42 : 62;
-    const refDist = weaponId === 'awp' ? 18 : weaponId === 'knife' ? 5 : weaponId === 'usp' || weaponId === 'm4a1' ? 9 : 13;
+    const def = WEAPONS[weaponId];
+    const suppressedShot = weaponId === 'usp' || weaponId === 'm4a1' || weaponId === 'mp5sd';
+    const maxRange = weaponId === 'awp' || weaponId === 'ssg08' || weaponId === 'g3sg1' || weaponId === 'scar20' ? 85 : weaponId === 'knife' ? 14 : suppressedShot ? 42 : 62;
+    const refDist = weaponId === 'awp' ? 18 : weaponId === 'knife' ? 5 : suppressedShot ? 9 : 13;
     const vol = this.distanceAttenuation(distance, refDist, maxRange);
     if (vol <= 0.005) return;
 
@@ -278,11 +280,24 @@ export class AudioManager {
         this.playTone(ctx, out, 'sine', now + 0.015, 0.09, 2400 * pitchJitter, 1400, 0.06 * vol, 0.005);
         break;
       }
+
+      default: {
+        // Generic gunshot for the rest of the CS:GO arsenal, voiced by calibre class
+        const heavy = def?.damage !== undefined && def.damage >= 75;
+        const quiet = suppressedShot;
+        const base = quiet ? 150 : heavy ? 175 : 190;
+        this.playTone(ctx, out, 'triangle', now, heavy ? 0.16 : 0.1, base * pitchJitter, heavy ? 46 : 56, (heavy ? 0.6 : 0.42) * vol * (quiet ? 0.5 : 1), 0.002);
+        this.playNoiseBurst(ctx, out, noise, now, heavy ? 0.2 : 0.13, (heavy ? 0.62 : 0.5) * vol * (quiet ? 0.55 : 1), quiet ? 'bandpass' : 'highpass', quiet ? 2300 * pitchJitter : 1900 * pitchJitter, quiet ? 900 : 700, 0.9, heavy ? 20 : 12);
+        if (!quiet) {
+          this.playNoiseBurst(ctx, out, noise, now + 0.01, 0.05, 0.28 * vol, 'highpass', 2800, 1400, 0.7, 8);
+        }
+        break;
+      }
     }
   }
 
   playReload(weaponId: WeaponId): void {
-    if (weaponId === 'knife' || weaponId === 'he' || weaponId === 'flash') return;
+    if (WEAPONS[weaponId]?.kind !== 'hitscan') return;
     const env = this.ensureReady();
     if (!env) return;
     const { ctx, out, noise } = env;

@@ -23,6 +23,8 @@ const MATERIAL_SPECS: Record<BoxMaterial, MaterialSpec> = {
   floor_tile: { tileSize: 3.0, roughness: 0.78, metalness: 0.06, bumpScale: 0.025 },
   accent_ct: { tileSize: 2.6, roughness: 0.52, metalness: 0.18, bumpScale: 0.035 },
   accent_t: { tileSize: 2.6, roughness: 0.54, metalness: 0.18, bumpScale: 0.035 },
+  site_mark_a: { tileSize: 4.0, roughness: 0.9, metalness: 0.0, bumpScale: 0.02 },
+  site_mark_b: { tileSize: 4.0, roughness: 0.9, metalness: 0.0, bumpScale: 0.02 },
 };
 
 const TEX_SIZE = 512;
@@ -561,6 +563,42 @@ function drawAccentBanner(
   addTileableSpeckle(ctx, rng, 1200, 'rgba(255, 255, 255, 0.09)', 'rgba(10, 12, 16, 0.16)', 1, 2.6);
 }
 
+function drawSiteMark(
+  ctx: CanvasRenderingContext2D,
+  rng: () => number,
+  baseHex: string,
+  stripeHex: string,
+  label: string,
+): void {
+  const s = TEX_SIZE;
+  // Worn painted concrete pad with hazard border and big bombsite letter
+  ctx.fillStyle = '#c9b18b';
+  ctx.fillRect(0, 0, s, s);
+  addTileableSpeckle(ctx, rng, 1600, 'rgba(255, 255, 255, 0.06)', 'rgba(30, 24, 16, 0.1)', 1, 3);
+  ctx.strokeStyle = baseHex;
+  ctx.lineWidth = 26;
+  ctx.strokeRect(26, 26, s - 52, s - 52);
+  ctx.strokeStyle = stripeHex;
+  ctx.lineWidth = 8;
+  ctx.setLineDash([26, 22]);
+  ctx.strokeRect(52, 52, s - 104, s - 104);
+  ctx.setLineDash([]);
+  ctx.fillStyle = baseHex;
+  ctx.globalAlpha = 0.85;
+  ctx.font = 'bold 300px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, s * 0.5, s * 0.52);
+  ctx.globalAlpha = 1;
+  // Scuff chips over the paint
+  for (let i = 0; i < 28; i++) {
+    ctx.fillStyle = 'rgba(201, 177, 139, 0.75)';
+    const x = rng() * s;
+    const y = rng() * s;
+    ctx.fillRect(x, y, 6 + rng() * 18, 3 + rng() * 8);
+  }
+}
+
 function generateDiffuseCanvas(mat: BoxMaterial): HTMLCanvasElement {
   const { canvas, ctx } = makeCanvas(TEX_SIZE);
   const rng = createRng(hashSeed(`mini-cs-tex-${mat}`));
@@ -595,6 +633,12 @@ function generateDiffuseCanvas(mat: BoxMaterial): HTMLCanvasElement {
       break;
     case 'accent_t':
       drawAccentBanner(ctx, rng, '#b85f24', '#6d3510', '#f0a64b', 'T');
+      break;
+    case 'site_mark_a':
+      drawSiteMark(ctx, rng, '#b03a2e', '#f2e6d0', 'A');
+      break;
+    case 'site_mark_b':
+      drawSiteMark(ctx, rng, '#c07a1e', '#f2e6d0', 'B');
       break;
   }
 

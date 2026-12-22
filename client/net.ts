@@ -2,6 +2,7 @@ import {
   clampPitch,
   normalizeYaw,
   stepPlayerPhysics,
+  stepSourcePhysics,
   type GrenadeSnapshot,
   type InputPacket,
   type Loadout,
@@ -20,6 +21,7 @@ import {
   type Team,
   type Vec3,
   type WeaponId,
+  type GrenadeWeaponId,
 } from '../shared/index';
 
 export const DEFAULT_INTERP_DELAY_MS = 90;
@@ -72,7 +74,7 @@ export interface InterpolatedGrenadeState {
   id: string;
   ownerId: string;
   team: Team;
-  kind: 'he' | 'flash';
+  kind: GrenadeWeaponId;
   x: number;
   y: number;
   z: number;
@@ -121,6 +123,12 @@ export class LocalPredictor {
   private renderError: Vec3 = { x: 0, y: 0, z: 0 };
   private initialized = false;
   private lastAlive = false;
+  private useSourcePhysics = false;
+
+  /** Switch prediction to the Source-style movement profile (bomb mode). */
+  setPhysicsMode(source: boolean): void {
+    this.useSourcePhysics = source;
+  }
 
   reset(snapshot: PlayerSnapshot): void {
     this.state = {
@@ -187,26 +195,35 @@ export class LocalPredictor {
     }
   }
 
+  private stepPhysics(
+    state: PlayerPhysicsState,
+    packet: InputPacket,
+    speedMult: number,
+    dt: number,
+    map: MapDef,
+  ): PlayerPhysicsState {
+    const moveInput = {
+      forward: packet.forward,
+      right: packet.right,
+      jump: packet.jump,
+      crouch: packet.crouch,
+      walk: packet.walk,
+      yaw: packet.yaw,
+      pitch: packet.pitch,
+      speedMult,
+    };
+    if (this.useSourcePhysics) {
+      return stepSourcePhysics(state, moveInput, dt, map);
+    }
+    return stepPlayerPhysics(state, moveInput, dt, map);
+  }
+
   /** Apply a local input step immediately and queue it for server reconciliation. */
   predictStep(packet: InputPacket, map: MapDef, speedMult = 1.0): PlayerPhysicsState {
     const dt = clampDt(packet.dt);
     const normalizedPacket: InputPacket = { ...packet, dt };
 
-    this.state = stepPlayerPhysics(
-      this.state,
-      {
-        forward: normalizedPacket.forward,
-        right: normalizedPacket.right,
-        jump: normalizedPacket.jump,
-        crouch: normalizedPacket.crouch,
-        walk: normalizedPacket.walk,
-        yaw: normalizedPacket.yaw,
-        pitch: normalizedPacket.pitch,
-        speedMult,
-      },
-      dt,
-      map,
-    );
+    this.state = this.stepPhysics(this.state, normalizedPacket, speedMult, dt, map);
 
     this.pendingInputs.push({ packet: normalizedPacket, speedMult });
     if (this.pendingInputs.length > MAX_PENDING_INPUTS) {
@@ -261,21 +278,7 @@ export class LocalPredictor {
 
     for (let i = 0; i < this.pendingInputs.length; i++) {
       const { packet, speedMult } = this.pendingInputs[i];
-      replayed = stepPlayerPhysics(
-        replayed,
-        {
-          forward: packet.forward,
-          right: packet.right,
-          jump: packet.jump,
-          crouch: packet.crouch,
-          walk: packet.walk,
-          yaw: packet.yaw,
-          pitch: packet.pitch,
-          speedMult,
-        },
-        clampDt(packet.dt),
-        map,
-      );
+      replayed = this.stepPhysics(replayed, packet, speedMult, clampDt(packet.dt), map);
     }
 
     // Preserve local mouse look so camera never snaps backward to an older server tick
@@ -816,6 +819,21 @@ export class NetClient {
 
   sendChat(text: string): boolean {
     return this.send({ type: 'chat', text });
+  }
+
+  buy(item: string): boolean {
+    return this.send({ type: 'buy', item });
+  }
+
+  sendDebugSet(patch: {
+    weaponId: string;
+    damage?: number;
+    fireRateRpm?: number;
+    headshotMultiplier?: number;
+    reloadTimeSec?: number;
+    magSize?: number;
+  }): boolean {
+    return this.send({ type: 'debug_set', ...patch });
   }
 
   private handleMessage(msg: ServerMessage): void {

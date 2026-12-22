@@ -1,3 +1,5 @@
+import { buildDust2BombMap } from './dust2BombMap';
+
 export interface Vec3 {
   x: number;
   y: number;
@@ -14,7 +16,9 @@ export type BoxMaterial =
   | 'wall_dark'
   | 'floor_tile'
   | 'accent_ct'
-  | 'accent_t';
+  | 'accent_t'
+  | 'site_mark_a'
+  | 'site_mark_b';
 
 export interface MapBox {
   id: string;
@@ -40,7 +44,42 @@ export interface MapBounds {
   maxZ: number;
 }
 
-export type MapId = 'mini_dust2' | 'mini_warehouse';
+export type MapId = 'mini_dust2' | 'mini_warehouse' | 'dust2_bomb';
+
+export interface BombSiteDef {
+  name: 'A' | 'B';
+  center: Vec3;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  radiusM: number;
+}
+
+export interface TacticalSpotDef {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}
+
+export interface MapRegionDef {
+  id: string;
+  label: string;
+  center: Vec3;
+  size: Vec3;
+}
+
+export interface IndoorLightDef {
+  x: number;
+  y: number;
+  z: number;
+  color: string;
+  intensity: number;
+  distance: number;
+}
 
 export interface MapDef {
   id: MapId;
@@ -60,6 +99,11 @@ export interface MapDef {
     t: SpawnPoint[];
     ffa: SpawnPoint[];
   };
+  /** Bomb mode data (only on bomb-enabled maps). */
+  bombSites?: BombSiteDef[];
+  tacticalSpots?: TacticalSpotDef[];
+  regions?: MapRegionDef[];
+  indoorLights?: IndoorLightDef[];
 }
 
 function box(
@@ -363,15 +407,22 @@ export const MAP_MINI_WAREHOUSE: MapDef = {
   },
 };
 
+export const MAP_DUST2_BOMB: MapDef = buildDust2BombMap();
+
 export const MAPS: Record<MapId, MapDef> = {
   mini_dust2: MAP_MINI_DUST2,
   mini_warehouse: MAP_MINI_WAREHOUSE,
+  dust2_bomb: MAP_DUST2_BOMB,
 };
 
-export const MAP_LIST: readonly MapDef[] = [MAP_MINI_DUST2, MAP_MINI_WAREHOUSE];
+export const MAP_LIST: readonly MapDef[] = [
+  MAP_MINI_DUST2,
+  MAP_MINI_WAREHOUSE,
+  MAP_DUST2_BOMB,
+];
 
 export function isMapId(id: string): id is MapId {
-  return id === 'mini_dust2' || id === 'mini_warehouse';
+  return id === 'mini_dust2' || id === 'mini_warehouse' || id === 'dust2_bomb';
 }
 
 export function getMap(id: MapId): MapDef {

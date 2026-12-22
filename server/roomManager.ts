@@ -156,7 +156,7 @@ export class RoomManager {
           });
           return;
         }
-        if (msg.mode !== 'tdm' && msg.mode !== 'ffa') {
+        if (msg.mode !== 'tdm' && msg.mode !== 'ffa' && msg.mode !== 'bomb') {
           client.send({
             type: 'error',
             code: 'INVALID_MODE',
@@ -314,6 +314,27 @@ export class RoomManager {
         const room = this.requireClientRoom(client);
         if (!room) return;
         room.handleChat(client.id, msg.text);
+        return;
+      }
+
+      case 'buy': {
+        const room = this.requireClientRoom(client);
+        if (!room) return;
+        room.handleBuy(client.id, msg.item);
+        return;
+      }
+
+      case 'debug_set': {
+        const room = this.requireClientRoom(client);
+        if (!room) return;
+        room.handleDebugSet(client.id, {
+          weaponId: msg.weaponId,
+          damage: msg.damage,
+          fireRateRpm: msg.fireRateRpm,
+          headshotMultiplier: msg.headshotMultiplier,
+          reloadTimeSec: msg.reloadTimeSec,
+          magSize: msg.magSize,
+        });
         return;
       }
     }
