@@ -5,6 +5,7 @@ import type {
   Loadout,
   RoomSummary,
   ServerInfoResponse,
+  StatsResponse,
   Team,
 } from '../../shared/protocol';
 import {
@@ -12,6 +13,8 @@ import {
   PRIMARY_WEAPONS,
   SECONDARY_WEAPONS,
   WEAPONS,
+  WEAPON_PRESETS,
+  WEAPON_PRESET_LIST,
   isPrimaryWeapon,
   isSecondaryWeapon,
 } from '../../shared/weapons';
@@ -19,12 +22,15 @@ import type {
   PrimaryWeaponId,
   SecondaryWeaponId,
   WeaponId,
+  WeaponPreset,
 } from '../../shared/weapons';
+import { renderQrToCanvas } from './qrcode';
 
 export interface CreateRoomParams {
   name: string;
   mapId: MapId;
   mode: GameMode;
+  weaponPreset?: WeaponPreset;
   maxPlayers: number;
   scoreLimit: number;
   timeLimitSec: number;
@@ -43,6 +49,7 @@ export interface LobbyCallbacks {
   onRefreshRooms?: () => void;
   onCreateRoom?: (params: CreateRoomParams) => void;
   onJoinRoom?: (params: JoinRoomParams) => void;
+  onRefreshStats?: () => void;
 }
 
 export interface WeaponStatBars {
@@ -61,30 +68,53 @@ const WEAPON_DISPLAY_NAMES: Record<WeaponId, string> = {
   ak47: 'AK-47',
   m4a1: 'M4A1-S',
   awp: 'AWP',
+  mp5: 'MP5-SD',
+  p90: 'P90',
+  nova: 'Nova',
+  xm1014: 'XM1014',
   usp: 'USP-S',
   deagle: 'Deagle',
   knife: '战术刀',
   he: '高爆雷',
   flash: '闪光弹',
+  smoke: '烟雾弹',
+  c4: 'C4 炸药包',
 };
 
 const WEAPON_SHORT_LABELS: Record<WeaponId, string> = {
   ak47: 'AK-47',
   m4a1: 'M4A1-S',
   awp: 'AWP',
+  mp5: 'MP5',
+  p90: 'P90',
+  nova: 'Nova',
+  xm1014: 'XM1014',
   usp: 'USP-S',
   deagle: 'Deagle',
   knife: '战术刀',
   he: '高爆雷',
   flash: '闪光弹',
+  smoke: '烟雾弹',
+  c4: 'C4',
 };
 
 const WEAPON_ROLE_TAGS: Record<PrimaryWeaponId | SecondaryWeaponId, string> = {
   ak47: '30发 · 步枪',
   m4a1: '30发 · 消音',
   awp: '5发 · 狙击',
+  mp5: '30发 · 冲锋',
+  p90: '50发 · 冲锋',
+  nova: '8发 · 霰弹',
+  xm1014: '7发 · 连喷',
   usp: '12发 · 消音',
   deagle: '7发 · 重型',
+};
+
+const MAP_SHORT_NAMES: Record<MapId, string> = {
+  mini_dust2: '迷你沙漠',
+  mini_warehouse: '迷你仓库',
+  mini_inferno: '迷你小镇',
+  mini_awp_arena: '狙击广场',
 };
 
 const CONTROLS_LEGEND: ReadonlyArray<{ key: string; desc: string }> = [
@@ -92,14 +122,14 @@ const CONTROLS_LEGEND: ReadonlyArray<{ key: string; desc: string }> = [
   { key: 'Shift', desc: '静步' },
   { key: 'Ctrl', desc: '蹲下' },
   { key: 'Space', desc: '跳跃' },
-  { key: '左键', desc: '射击' },
-  { key: '右键', desc: 'AWP开镜' },
-  { key: 'R', desc: '换弹' },
-  { key: '1-5', desc: '切枪/投掷物' },
-  { key: 'B', desc: '换装备' },
+  { key: '左/右键', desc: '射击 / 开镜' },
+  { key: 'R / F', desc: '换弹 / 检视' },
+  { key: '1-7', desc: '切枪/雷/C4' },
+  { key: 'E', desc: '安放/拆除 C4' },
+  { key: 'B', desc: '买枪 / 换装' },
+  { key: 'Z', desc: '战术无线电' },
   { key: 'Tab', desc: '记分板' },
-  { key: 'T', desc: '聊天' },
-  { key: 'Esc', desc: '菜单/设置' },
+  { key: 'T / Esc', desc: '聊天 / 菜单' },
 ];
 
 const TOUCH_CONTROLS_LEGEND: ReadonlyArray<{ key: string; desc: string }> = [
@@ -108,9 +138,9 @@ const TOUCH_CONTROLS_LEGEND: ReadonlyArray<{ key: string; desc: string }> = [
   { key: '右开火', desc: '按住拖动边射边瞄' },
   { key: '左开火', desc: '三/四指左侧开火' },
   { key: '弧形键', desc: '开镜 / 换弹 / 跳 / 蹲' },
-  { key: '武器栏', desc: '点按 1-5 切枪投雷' },
-  { key: '顶部栏', desc: '菜单 / 战绩 / 聊天 / 全屏' },
-  { key: '横屏', desc: '推荐横屏游玩最佳手感' },
+  { key: '情境键', desc: 'E 拆装 C4 / 无线电' },
+  { key: '武器栏', desc: '点按 1-7 切枪/雷/C4' },
+  { key: '顶部栏', desc: '商店 / 检视 / 菜单 / 战绩' },
 ];
 
 export function getWeaponDisplayName(id: WeaponId): string {
@@ -121,24 +151,51 @@ export function getWeaponShortLabel(id: WeaponId): string {
   return WEAPON_SHORT_LABELS[id] ?? WEAPONS[id]?.shortName ?? id;
 }
 
-const MAP_SHORT_NAMES: Record<MapId, string> = {
-  mini_dust2: '迷你沙漠',
-  mini_warehouse: '迷你仓库',
-};
-
 export function getMapShortName(mapId: MapId): string {
   return MAP_SHORT_NAMES[mapId] ?? MAPS[mapId].name;
 }
 
+export function getModeLabel(mode: GameMode): string {
+  switch (mode) {
+    case 'tdm':
+      return '团队死斗 TDM';
+    case 'ffa':
+      return '个人混战 FFA';
+    case 'defuse':
+      return '经典爆破 C4';
+    case 'gungame':
+      return '军备竞赛 GG';
+  }
+}
+
+export function getModeBadgeClass(mode: GameMode): string {
+  switch (mode) {
+    case 'tdm':
+      return 'mc-badge mc-badge-tdm';
+    case 'ffa':
+      return 'mc-badge mc-badge-ffa';
+    case 'defuse':
+      return 'mc-badge mc-badge-defuse';
+    case 'gungame':
+      return 'mc-badge mc-badge-gungame';
+  }
+}
+
+export function getWeaponPresetLabel(preset: WeaponPreset): string {
+  return WEAPON_PRESETS[preset]?.name ?? preset;
+}
+
 export function getWeaponStatBars(id: WeaponId): WeaponStatBars {
   const w = WEAPONS[id];
-  const damagePct = Math.max(8, Math.min(100, Math.round((w.damage / 115) * 100)));
-  const rpmPct = Math.max(8, Math.min(100, Math.round((w.fireRateRpm / 700) * 100)));
+  const effectiveDamage =
+    w.pellets > 1 ? w.damage * Math.min(w.pellets, 5) : w.damage;
+  const damagePct = Math.max(8, Math.min(100, Math.round((effectiveDamage / 115) * 100)));
+  const rpmPct = Math.max(8, Math.min(100, Math.round((w.fireRateRpm / 860) * 100)));
   const effectiveSpread =
     w.canScope && w.scopeSpreadMult !== undefined
       ? w.baseSpread * w.scopeSpreadMult
-      : w.baseSpread;
-  const accuracyPct = Math.max(15, Math.min(99, Math.round(100 - effectiveSpread * 4000)));
+      : w.baseSpread + (w.pelletSpread ? w.pelletSpread * 0.25 : 0);
+  const accuracyPct = Math.max(15, Math.min(99, Math.round(100 - effectiveSpread * 3800)));
   return {
     damagePct,
     rpmPct,
@@ -189,13 +246,15 @@ export function createWeaponCardElement(
   testId: string,
   onClick: () => void,
 ): HTMLButtonElement {
+  const w = WEAPONS[weaponId];
   const stats = getWeaponStatBars(weaponId);
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = selected ? 'weapon-card selected' : 'weapon-card';
   btn.dataset.testid = testId;
   btn.dataset.weaponId = weaponId;
-  btn.title = `${getWeaponDisplayName(weaponId)} · 身体 ${stats.damageVal} / 爆头 ${stats.headDamageVal} · ${stats.rpmVal} RPM`;
+  const pelletHint = w.pellets > 1 ? ` ×${w.pellets}弹片` : '';
+  btn.title = `${getWeaponDisplayName(weaponId)} · 身体 ${stats.damageVal}${pelletHint} / 爆头 ${stats.headDamageVal} · ${stats.rpmVal} RPM`;
 
   const top = document.createElement('div');
   top.className = 'weapon-card-top';
@@ -304,23 +363,42 @@ export class LobbyView {
   private activeUrl = '';
   private connected = false;
   private copyResetTimer: number | null = null;
+  private qrCopyResetTimer: number | null = null;
 
-  // Key DOM refs
+  // Header & LAN QR refs
   private readonly lanUrlWrap: HTMLDivElement;
   private readonly lanStatsEl: HTMLSpanElement;
   private readonly copyBtn: HTMLButtonElement;
+  private readonly qrThumbCanvas: HTMLCanvasElement;
   private readonly connPill: HTMLDivElement;
   private readonly connTextEl: HTMLSpanElement;
+
+  // QR Modal refs
+  private readonly qrModalEl: HTMLDivElement;
+  private readonly qrLargeCanvas: HTMLCanvasElement;
+  private readonly qrModalUrlEl: HTMLDivElement;
+  private readonly qrModalCopyBtn: HTMLButtonElement;
+
+  // Stats Modal refs
+  private readonly statsModalEl: HTMLDivElement;
+  private readonly statsTableBody: HTMLTableSectionElement;
+  private readonly statsEmptyEl: HTMLDivElement;
+  private readonly statsMetaEl: HTMLSpanElement;
+
+  // Left Panel refs
   private readonly nicknameInput: HTMLInputElement;
   private readonly primaryGrid: HTMLDivElement;
   private readonly secondaryGrid: HTMLDivElement;
   private readonly controlsTitleEl: HTMLDivElement;
   private readonly controlsGridEl: HTMLDivElement;
+
+  // Right Panel refs
   private readonly roomCountBadge: HTMLSpanElement;
   private readonly createDrawer: HTMLFormElement;
   private readonly createNameInput: HTMLInputElement;
   private readonly createModeSelect: HTMLSelectElement;
   private readonly createMapSelect: HTMLSelectElement;
+  private readonly createPresetSelect: HTMLSelectElement;
   private readonly createMaxSelect: HTMLSelectElement;
   private readonly createScoreSelect: HTMLSelectElement;
   private readonly createTimeSelect: HTMLSelectElement;
@@ -364,13 +442,13 @@ export class LobbyView {
     brandText.append(title, sub);
     brand.append(logo, brandText);
 
-    // LAN URL bar
+    // LAN URL + Offline QR Code Bar
     const lanBar = document.createElement('div');
     lanBar.className = 'lan-bar';
 
     const lanLabel = document.createElement('span');
     lanLabel.className = 'lan-bar-label';
-    lanLabel.textContent = '局域网联机地址';
+    lanLabel.textContent = '局域网联机';
 
     this.lanUrlWrap = document.createElement('div');
 
@@ -383,13 +461,37 @@ export class LobbyView {
       void this.handleCopyUrl();
     });
 
+    const qrThumbBtn = document.createElement('button');
+    qrThumbBtn.type = 'button';
+    qrThumbBtn.className = 'lan-qr-thumb-btn';
+    qrThumbBtn.dataset.testid = 'lan-qr-btn';
+    qrThumbBtn.title = '点击放大扫码联机';
+    qrThumbBtn.setAttribute('aria-label', '放大局域网二维码');
+    this.qrThumbCanvas = document.createElement('canvas');
+    this.qrThumbCanvas.className = 'lan-qr-thumb-canvas';
+    qrThumbBtn.appendChild(this.qrThumbCanvas);
+    qrThumbBtn.addEventListener('click', () => this.openQrModal());
+
     this.lanStatsEl = document.createElement('span');
     this.lanStatsEl.className = 'lan-stats tabular';
     this.lanStatsEl.textContent = '房间 0 · 在线 0';
 
-    lanBar.append(lanLabel, this.lanUrlWrap, this.copyBtn, this.lanStatsEl);
+    lanBar.append(lanLabel, this.lanUrlWrap, this.copyBtn, qrThumbBtn, this.lanStatsEl);
 
-    // Connection Status Pill
+    // Header Right: Stats Button + Connection Pill
+    const headerRight = document.createElement('div');
+    headerRight.className = 'lobby-header-right';
+
+    const statsBtn = document.createElement('button');
+    statsBtn.type = 'button';
+    statsBtn.className = 'mc-btn mc-btn-sm';
+    statsBtn.dataset.testid = 'stats-btn';
+    statsBtn.textContent = '战绩榜';
+    statsBtn.addEventListener('click', () => {
+      this.openStatsModal();
+      this.callbacks.onRefreshStats?.();
+    });
+
     this.connPill = document.createElement('div');
     this.connPill.className = 'conn-pill connecting';
     this.connPill.dataset.testid = 'connection-status';
@@ -399,7 +501,8 @@ export class LobbyView {
     this.connTextEl.textContent = '连接中...';
     this.connPill.append(connDot, this.connTextEl);
 
-    header.append(brand, lanBar, this.connPill);
+    headerRight.append(statsBtn, this.connPill);
+    header.append(brand, lanBar, headerRight);
 
     // === Main 2-Column Content ===
     const main = document.createElement('main');
@@ -425,7 +528,8 @@ export class LobbyView {
     const nickLabel = document.createElement('label');
     nickLabel.className = 'field-label';
     nickLabel.htmlFor = 'mc-nickname-input';
-    nickLabel.innerHTML = '<span>玩家代号</span><span style="color:var(--text-muted);font-weight:400;">自动保存</span>';
+    nickLabel.innerHTML =
+      '<span>玩家代号</span><span style="color:var(--text-muted);font-weight:400;">自动保存</span>';
 
     this.nicknameInput = document.createElement('input');
     this.nicknameInput.id = 'mc-nickname-input';
@@ -457,14 +561,14 @@ export class LobbyView {
     });
     profileRow.append(nickLabel, this.nicknameInput);
 
-    // Primary Loadout
+    // Primary Loadout (All 7 primary weapons in crisp 2-col compact grid)
     const primarySection = document.createElement('div');
     primarySection.className = 'loadout-section';
     const primaryTitle = document.createElement('div');
     primaryTitle.className = 'loadout-section-title';
-    primaryTitle.innerHTML = '<span>主武器 (槽位 1)</span><span>伤害 / 射速 / 精准</span>';
+    primaryTitle.innerHTML = '<span>主武器 (7 款可选 · 槽位 1)</span><span>伤害 / 射速 / 精准</span>';
     this.primaryGrid = document.createElement('div');
-    this.primaryGrid.className = 'weapon-grid weapon-grid-3';
+    this.primaryGrid.className = 'weapon-grid weapon-grid-2 weapon-grid-compact';
     primarySection.append(primaryTitle, this.primaryGrid);
 
     // Secondary Loadout
@@ -472,9 +576,9 @@ export class LobbyView {
     secondarySection.className = 'loadout-section';
     const secondaryTitle = document.createElement('div');
     secondaryTitle.className = 'loadout-section-title';
-    secondaryTitle.innerHTML = '<span>副武器 (槽位 2)</span><span>附带 战术刀 + 高爆雷 + 闪光弹</span>';
+    secondaryTitle.innerHTML = '<span>副武器 (槽位 2)</span><span>附带 刀 / 高爆 / 闪光 / 烟雾</span>';
     this.secondaryGrid = document.createElement('div');
-    this.secondaryGrid.className = 'weapon-grid weapon-grid-2';
+    this.secondaryGrid.className = 'weapon-grid weapon-grid-2 weapon-grid-compact';
     secondarySection.append(secondaryTitle, this.secondaryGrid);
 
     // Controls Legend
@@ -533,7 +637,7 @@ export class LobbyView {
     toolbar.append(refreshBtn, toggleCreateBtn);
     rightHeader.append(rightTitleWrap, toolbar);
 
-    // Collapsible Create Room Drawer
+    // Collapsible Create Room Drawer (4 modes, 4 maps, weapon presets)
     this.createDrawer = document.createElement('form');
     this.createDrawer.className = 'create-room-drawer hidden';
     this.createDrawer.dataset.testid = 'create-room-form';
@@ -547,11 +651,11 @@ export class LobbyView {
     this.createNameInput.type = 'text';
     this.createNameInput.className = 'mc-input';
     this.createNameInput.maxLength = 32;
-    this.createNameInput.placeholder = '例如：午休刚枪局 / Dust2 对战';
+    this.createNameInput.placeholder = '例如：午休爆破局 / 小镇刚枪';
     this.createNameInput.dataset.testid = 'create-room-name';
     nameField.appendChild(this.createNameInput);
 
-    // Mode
+    // Mode (4 modes)
     const modeField = this.makeFormField('对战模式');
     this.createModeSelect = document.createElement('select');
     this.createModeSelect.className = 'mc-select';
@@ -559,10 +663,12 @@ export class LobbyView {
     this.addOptions(this.createModeSelect, [
       { value: 'tdm', label: '团队死斗 (TDM)' },
       { value: 'ffa', label: '个人混战 (FFA)' },
+      { value: 'defuse', label: '经典爆破 (C4)' },
+      { value: 'gungame', label: '军备竞赛 (GunGame)' },
     ]);
     modeField.appendChild(this.createModeSelect);
 
-    // Map
+    // Map (4 maps)
     const mapField = this.makeFormField('地图选择');
     this.createMapSelect = document.createElement('select');
     this.createMapSelect.className = 'mc-select';
@@ -572,6 +678,17 @@ export class LobbyView {
       MAP_LIST.map((m) => ({ value: m.id, label: m.name })),
     );
     mapField.appendChild(this.createMapSelect);
+
+    // Weapon Preset (TDM / FFA only)
+    const presetField = this.makeFormField('武器规则');
+    this.createPresetSelect = document.createElement('select');
+    this.createPresetSelect.className = 'mc-select';
+    this.createPresetSelect.dataset.testid = 'create-room-weapon-preset';
+    this.addOptions(
+      this.createPresetSelect,
+      WEAPON_PRESET_LIST.map((p) => ({ value: p.id, label: p.name })),
+    );
+    presetField.appendChild(this.createPresetSelect);
 
     // Max Players (2-16)
     const maxField = this.makeFormField('人数上限');
@@ -590,21 +707,15 @@ export class LobbyView {
     this.createMaxSelect.value = '12';
     maxField.appendChild(this.createMaxSelect);
 
-    // Kill limit (15 / 25 / 30 / 50)
-    const scoreField = this.makeFormField('目标击杀');
+    // Score / Round limit
+    const scoreField = this.makeFormField('胜负目标');
     this.createScoreSelect = document.createElement('select');
     this.createScoreSelect.className = 'mc-select';
     this.createScoreSelect.dataset.testid = 'create-room-score-limit';
-    this.addOptions(this.createScoreSelect, [
-      { value: '15', label: '15 击杀' },
-      { value: '25', label: '25 击杀' },
-      { value: '30', label: '30 击杀' },
-      { value: '50', label: '50 击杀' },
-    ]);
-    this.createScoreSelect.value = '30';
+    this.syncScoreOptionsForMode('tdm');
     scoreField.appendChild(this.createScoreSelect);
 
-    // Time limit (5 / 8 / 10 / 15 min)
+    // Time limit
     const timeField = this.makeFormField('单局时长');
     this.createTimeSelect = document.createElement('select');
     this.createTimeSelect.className = 'mc-select';
@@ -614,11 +725,20 @@ export class LobbyView {
       { value: '480', label: '8 分钟' },
       { value: '600', label: '10 分钟' },
       { value: '900', label: '15 分钟' },
+      { value: '1200', label: '20 分钟' },
     ]);
     this.createTimeSelect.value = '600';
     timeField.appendChild(this.createTimeSelect);
 
-    formGrid.append(nameField, modeField, mapField, maxField, scoreField, timeField);
+    formGrid.append(
+      nameField,
+      modeField,
+      mapField,
+      presetField,
+      maxField,
+      scoreField,
+      timeField,
+    );
 
     const formFooter = document.createElement('div');
     formFooter.className = 'create-form-footer';
@@ -650,10 +770,15 @@ export class LobbyView {
 
     this.createMapSelect.addEventListener('change', () => this.updateMapDescHint());
     this.createModeSelect.addEventListener('change', () => {
-      if (this.createModeSelect.value === 'ffa' && this.createScoreSelect.value === '30') {
-        this.createScoreSelect.value = '25';
-      } else if (this.createModeSelect.value === 'tdm' && this.createScoreSelect.value === '25') {
-        this.createScoreSelect.value = '30';
+      const mode = this.createModeSelect.value as GameMode;
+      this.syncScoreOptionsForMode(mode);
+      const allowPreset = mode === 'tdm' || mode === 'ffa';
+      this.createPresetSelect.disabled = !allowPreset;
+      if (!allowPreset) {
+        this.createPresetSelect.value = 'all';
+      }
+      if (mode === 'defuse') {
+        this.createTimeSelect.value = '1200';
       }
     });
     this.createDrawer.addEventListener('submit', (e) => {
@@ -675,7 +800,7 @@ export class LobbyView {
 
     const thead = document.createElement('thead');
     const headRow = document.createElement('tr');
-    const headers = ['房间名称', '模式', '地图', '人数', '目标击杀', '操作'];
+    const headers = ['房间名称', '模式 / 规则', '地图', '人数', '目标', '操作'];
     headers.forEach((h, idx) => {
       const th = document.createElement('th');
       th.textContent = h;
@@ -696,7 +821,126 @@ export class LobbyView {
     rightPanel.append(rightHeader, this.createDrawer, rightBody);
 
     main.append(leftPanel, rightPanel);
-    this.root.append(header, main);
+
+    // === Enlarged Offline QR Modal ===
+    this.qrModalEl = document.createElement('div');
+    this.qrModalEl.className = 'lobby-modal-backdrop hidden';
+    this.qrModalEl.dataset.testid = 'qr-modal';
+    this.qrModalEl.addEventListener('click', (e) => {
+      if (e.target === this.qrModalEl) this.closeQrModal();
+    });
+
+    const qrCard = document.createElement('div');
+    qrCard.className = 'lobby-modal-card qr-modal-card';
+    const qrHead = document.createElement('div');
+    qrHead.className = 'panel-header';
+    const qrTitle = document.createElement('h3');
+    qrTitle.className = 'panel-title';
+    qrTitle.textContent = '手机扫码直连局域网';
+    const qrCloseBtn = document.createElement('button');
+    qrCloseBtn.type = 'button';
+    qrCloseBtn.className = 'mc-btn mc-btn-sm';
+    qrCloseBtn.dataset.testid = 'qr-modal-close';
+    qrCloseBtn.textContent = '关闭';
+    qrCloseBtn.addEventListener('click', () => this.closeQrModal());
+    qrHead.append(qrTitle, qrCloseBtn);
+
+    const qrBody = document.createElement('div');
+    qrBody.className = 'qr-modal-body';
+    const qrFrame = document.createElement('div');
+    qrFrame.className = 'qr-large-frame';
+    this.qrLargeCanvas = document.createElement('canvas');
+    this.qrLargeCanvas.className = 'qr-large-canvas';
+    this.qrLargeCanvas.dataset.testid = 'qr-modal-canvas';
+    qrFrame.appendChild(this.qrLargeCanvas);
+
+    this.qrModalUrlEl = document.createElement('div');
+    this.qrModalUrlEl.className = 'qr-modal-url';
+
+    const qrHint = document.createElement('div');
+    qrHint.className = 'qr-modal-hint';
+    qrHint.textContent = '同一 Wi-Fi / 局域网下打开手机相机扫码即可直连，100% 离线无需外网。';
+
+    this.qrModalCopyBtn = document.createElement('button');
+    this.qrModalCopyBtn.type = 'button';
+    this.qrModalCopyBtn.className = 'mc-btn mc-btn-primary';
+    this.qrModalCopyBtn.textContent = '复制联机地址';
+    this.qrModalCopyBtn.addEventListener('click', () => {
+      void this.handleCopyQrModalUrl();
+    });
+
+    qrBody.append(qrFrame, this.qrModalUrlEl, qrHint, this.qrModalCopyBtn);
+    qrCard.append(qrHead, qrBody);
+    this.qrModalEl.appendChild(qrCard);
+
+    // === Cumulative LAN Stats Modal ===
+    this.statsModalEl = document.createElement('div');
+    this.statsModalEl.className = 'lobby-modal-backdrop hidden';
+    this.statsModalEl.dataset.testid = 'stats-modal';
+    this.statsModalEl.addEventListener('click', (e) => {
+      if (e.target === this.statsModalEl) this.closeStatsModal();
+    });
+
+    const statsCard = document.createElement('div');
+    statsCard.className = 'lobby-modal-card stats-modal-card';
+    const statsHead = document.createElement('div');
+    statsHead.className = 'panel-header';
+
+    const statsHeadLeft = document.createElement('div');
+    statsHeadLeft.style.display = 'flex';
+    statsHeadLeft.style.alignItems = 'center';
+    statsHeadLeft.style.gap = '10px';
+    const statsTitle = document.createElement('h3');
+    statsTitle.className = 'panel-title';
+    statsTitle.textContent = '局域网累计战绩榜';
+    this.statsMetaEl = document.createElement('span');
+    this.statsMetaEl.className = 'mc-badge mc-badge-ct tabular';
+    this.statsMetaEl.textContent = '0 名玩家';
+    statsHeadLeft.append(statsTitle, this.statsMetaEl);
+
+    const statsHeadActions = document.createElement('div');
+    statsHeadActions.style.display = 'flex';
+    statsHeadActions.style.gap = '6px';
+    const statsRefreshBtn = document.createElement('button');
+    statsRefreshBtn.type = 'button';
+    statsRefreshBtn.className = 'mc-btn mc-btn-sm mc-btn-primary';
+    statsRefreshBtn.dataset.testid = 'stats-refresh-btn';
+    statsRefreshBtn.textContent = '刷新';
+    statsRefreshBtn.addEventListener('click', () => this.callbacks.onRefreshStats?.());
+
+    const statsCloseBtn = document.createElement('button');
+    statsCloseBtn.type = 'button';
+    statsCloseBtn.className = 'mc-btn mc-btn-sm';
+    statsCloseBtn.dataset.testid = 'stats-close-btn';
+    statsCloseBtn.textContent = '关闭';
+    statsCloseBtn.addEventListener('click', () => this.closeStatsModal());
+    statsHeadActions.append(statsRefreshBtn, statsCloseBtn);
+    statsHead.append(statsHeadLeft, statsHeadActions);
+
+    const statsBody = document.createElement('div');
+    statsBody.className = 'panel-body stats-modal-body';
+    const statsTable = document.createElement('table');
+    statsTable.className = 'sb-table stats-table';
+    const statsThead = document.createElement('thead');
+    const statsHRow = document.createElement('tr');
+    for (const col of ['玩家代号', '击杀', '死亡', 'K/D', '爆头率', '胜场', '场次']) {
+      const th = document.createElement('th');
+      th.textContent = col;
+      statsHRow.appendChild(th);
+    }
+    statsThead.appendChild(statsHRow);
+    this.statsTableBody = document.createElement('tbody');
+    statsTable.append(statsThead, this.statsTableBody);
+
+    this.statsEmptyEl = document.createElement('div');
+    this.statsEmptyEl.className = 'room-empty-state';
+    this.statsEmptyEl.textContent = '暂无局域网累计战绩，打完任意对局即可上榜！';
+
+    statsBody.append(statsTable, this.statsEmptyEl);
+    statsCard.append(statsHead, statsBody);
+    this.statsModalEl.appendChild(statsCard);
+
+    this.root.append(header, main, this.qrModalEl, this.statsModalEl);
     parent.appendChild(this.root);
 
     this.renderLanUrlControl();
@@ -710,6 +954,8 @@ export class LobbyView {
   }
 
   public hide(): void {
+    this.closeQrModal();
+    this.closeStatsModal();
     this.root.classList.add('hidden');
   }
 
@@ -736,23 +982,6 @@ export class LobbyView {
     this.renderControlsLegend(enabled);
   }
 
-  private renderControlsLegend(touchMode: boolean): void {
-    this.controlsTitleEl.textContent = touchMode ? '双指 / 多指触控说明' : '键鼠操作速查';
-    this.controlsGridEl.innerHTML = '';
-    const items = touchMode ? TOUCH_CONTROLS_LEGEND : CONTROLS_LEGEND;
-    for (const item of items) {
-      const el = document.createElement('div');
-      el.className = 'control-item';
-      const cap = document.createElement('span');
-      cap.className = 'keycap';
-      cap.textContent = item.key;
-      const desc = document.createElement('span');
-      desc.textContent = item.desc;
-      el.append(cap, desc);
-      this.controlsGridEl.appendChild(el);
-    }
-  }
-
   public setConnected(connected: boolean, statusText?: string): void {
     this.connected = connected;
     this.connPill.classList.remove('connected', 'connecting', 'disconnected');
@@ -772,7 +1001,6 @@ export class LobbyView {
   public updateServerInfo(info: ServerInfoResponse): void {
     const rawUrls = Array.isArray(info.urls) && info.urls.length > 0 ? info.urls : [];
     if (rawUrls.length > 0) {
-      // Prioritize non-loopback LAN addresses first
       const sorted = [...rawUrls].sort((a, b) => {
         const aLocal = a.includes('127.0.0.1') || a.includes('localhost') ? 1 : 0;
         const bLocal = b.includes('127.0.0.1') || b.includes('localhost') ? 1 : 0;
@@ -785,6 +1013,59 @@ export class LobbyView {
       this.renderLanUrlControl();
     }
     this.lanStatsEl.textContent = `房间 ${info.roomCount} · 在线 ${info.playerCount}`;
+  }
+
+  public updateStats(stats: StatsResponse): void {
+    const list = Array.isArray(stats.players) ? stats.players : [];
+    this.statsMetaEl.textContent = `${list.length} 名玩家`;
+    this.statsTableBody.innerHTML = '';
+
+    if (list.length === 0) {
+      this.statsEmptyEl.classList.remove('hidden');
+      return;
+    }
+    this.statsEmptyEl.classList.add('hidden');
+
+    list.forEach((rec, idx) => {
+      const tr = document.createElement('tr');
+      const rank = idx + 1;
+
+      const tdName = document.createElement('td');
+      const rankSpan = document.createElement('span');
+      rankSpan.className = `sb-rank-pill${rank <= 3 ? ` sb-rank-${rank}` : ''}`;
+      rankSpan.textContent = `#${rank}`;
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = rec.name;
+      tdName.append(rankSpan, nameSpan);
+
+      const tdKills = document.createElement('td');
+      tdKills.className = 'tabular';
+      tdKills.textContent = String(rec.kills);
+
+      const tdDeaths = document.createElement('td');
+      tdDeaths.className = 'tabular';
+      tdDeaths.textContent = String(rec.deaths);
+
+      const tdKd = document.createElement('td');
+      tdKd.className = 'tabular';
+      tdKd.textContent = Number.isFinite(rec.kd) ? rec.kd.toFixed(2) : '0.00';
+
+      const tdHs = document.createElement('td');
+      tdHs.className = 'tabular';
+      const hsPct = Number.isFinite(rec.hsRate) ? Math.round(rec.hsRate * 100) : 0;
+      tdHs.textContent = `${hsPct}%`;
+
+      const tdWins = document.createElement('td');
+      tdWins.className = 'tabular';
+      tdWins.textContent = String(rec.wins);
+
+      const tdMatches = document.createElement('td');
+      tdMatches.className = 'tabular';
+      tdMatches.textContent = String(rec.matches);
+
+      tr.append(tdName, tdKills, tdDeaths, tdKd, tdHs, tdWins, tdMatches);
+      this.statsTableBody.appendChild(tr);
+    });
   }
 
   public getPrimaryLanUrl(): string {
@@ -802,7 +1083,86 @@ export class LobbyView {
       window.clearTimeout(this.copyResetTimer);
       this.copyResetTimer = null;
     }
+    if (this.qrCopyResetTimer !== null) {
+      window.clearTimeout(this.qrCopyResetTimer);
+      this.qrCopyResetTimer = null;
+    }
     this.root.remove();
+  }
+
+  private renderControlsLegend(touchMode: boolean): void {
+    this.controlsTitleEl.textContent = touchMode ? '双指 / 多指触控说明' : '键鼠操作速查';
+    this.controlsGridEl.innerHTML = '';
+    const items = touchMode ? TOUCH_CONTROLS_LEGEND : CONTROLS_LEGEND;
+    for (const item of items) {
+      const el = document.createElement('div');
+      el.className = 'control-item';
+      const cap = document.createElement('span');
+      cap.className = 'keycap';
+      cap.textContent = item.key;
+      const desc = document.createElement('span');
+      desc.textContent = item.desc;
+      el.append(cap, desc);
+      this.controlsGridEl.appendChild(el);
+    }
+  }
+
+  private renderQrCanvases(): void {
+    renderQrToCanvas(this.qrThumbCanvas, this.activeUrl, {
+      size: 72,
+      margin: 2,
+      darkColor: '#0e131a',
+      lightColor: '#ffffff',
+    });
+    if (!this.qrModalEl.classList.contains('hidden')) {
+      renderQrToCanvas(this.qrLargeCanvas, this.activeUrl, {
+        size: 224,
+        margin: 4,
+        darkColor: '#0e131a',
+        lightColor: '#ffffff',
+      });
+      this.qrModalUrlEl.textContent = this.activeUrl;
+    }
+  }
+
+  private openQrModal(): void {
+    this.qrModalEl.classList.remove('hidden');
+    this.renderQrCanvases();
+  }
+
+  private closeQrModal(): void {
+    this.qrModalEl.classList.add('hidden');
+  }
+
+  private openStatsModal(): void {
+    this.statsModalEl.classList.remove('hidden');
+  }
+
+  private closeStatsModal(): void {
+    this.statsModalEl.classList.add('hidden');
+  }
+
+  private syncScoreOptionsForMode(mode: GameMode): void {
+    this.createScoreSelect.innerHTML = '';
+    if (mode === 'defuse') {
+      this.addOptions(this.createScoreSelect, [
+        { value: '5', label: '先赢 5 回合' },
+        { value: '8', label: '先赢 8 回合' },
+        { value: '12', label: '先赢 12 回合' },
+      ]);
+      this.createScoreSelect.value = '8';
+    } else if (mode === 'gungame') {
+      this.addOptions(this.createScoreSelect, [{ value: '10', label: '10 级武器通关' }]);
+      this.createScoreSelect.value = '10';
+    } else {
+      this.addOptions(this.createScoreSelect, [
+        { value: '15', label: '15 击杀' },
+        { value: '25', label: '25 击杀' },
+        { value: '30', label: '30 击杀' },
+        { value: '50', label: '50 击杀' },
+      ]);
+      this.createScoreSelect.value = mode === 'ffa' ? '25' : '30';
+    }
   }
 
   private toggleCreateDrawer(): void {
@@ -821,11 +1181,15 @@ export class LobbyView {
     const playerName = this.getNickname();
     const mapId = this.createMapSelect.value as MapId;
     const mode = this.createModeSelect.value as GameMode;
+    const weaponPreset: WeaponPreset =
+      mode === 'tdm' || mode === 'ffa'
+        ? (this.createPresetSelect.value as WeaponPreset)
+        : 'all';
     const roomName =
       this.createNameInput.value.trim().slice(0, 32) ||
-      `${getMapShortName(mapId)} ${mode === 'tdm' ? '团队死斗' : '个人混战'}`;
+      `${getMapShortName(mapId)} ${getModeLabel(mode)}`;
     const maxPlayers = Math.max(2, Math.min(16, Number(this.createMaxSelect.value) || 12));
-    const scoreLimit = Math.max(5, Number(this.createScoreSelect.value) || 30);
+    const scoreLimit = Math.max(1, Number(this.createScoreSelect.value) || 30);
     const timeLimitSec = Math.max(60, Number(this.createTimeSelect.value) || 600);
 
     this.createDrawer.classList.add('hidden');
@@ -833,6 +1197,7 @@ export class LobbyView {
       name: roomName,
       mapId,
       mode,
+      weaponPreset,
       maxPlayers,
       scoreLimit,
       timeLimitSec,
@@ -849,6 +1214,18 @@ export class LobbyView {
     this.copyResetTimer = window.setTimeout(() => {
       this.copyBtn.textContent = '复制地址';
       this.copyResetTimer = null;
+    }, 2000);
+  }
+
+  private async handleCopyQrModalUrl(): Promise<void> {
+    const ok = await copyTextToClipboard(this.activeUrl);
+    if (this.qrCopyResetTimer !== null) {
+      window.clearTimeout(this.qrCopyResetTimer);
+    }
+    this.qrModalCopyBtn.textContent = ok ? '已复制地址 ✓' : '复制失败';
+    this.qrCopyResetTimer = window.setTimeout(() => {
+      this.qrModalCopyBtn.textContent = '复制联机地址';
+      this.qrCopyResetTimer = null;
     }, 2000);
   }
 
@@ -874,9 +1251,11 @@ export class LobbyView {
       }
       select.addEventListener('change', () => {
         this.activeUrl = select.value;
+        this.renderQrCanvases();
       });
       this.lanUrlWrap.appendChild(select);
     }
+    this.renderQrCanvases();
   }
 
   private renderLoadoutCards(): void {
@@ -935,10 +1314,19 @@ export class LobbyView {
       tdName.textContent = room.name;
 
       const tdMode = document.createElement('td');
+      const modeStack = document.createElement('div');
+      modeStack.className = 'room-badges-wrap';
       const modeBadge = document.createElement('span');
-      modeBadge.className = room.mode === 'tdm' ? 'mc-badge mc-badge-tdm' : 'mc-badge mc-badge-ffa';
-      modeBadge.textContent = room.mode === 'tdm' ? '团队死斗 TDM' : '个人混战 FFA';
-      tdMode.appendChild(modeBadge);
+      modeBadge.className = getModeBadgeClass(room.mode);
+      modeBadge.textContent = getModeLabel(room.mode);
+      modeStack.appendChild(modeBadge);
+      if (room.weaponPreset && room.weaponPreset !== 'all') {
+        const presetBadge = document.createElement('span');
+        presetBadge.className = 'mc-badge mc-badge-preset';
+        presetBadge.textContent = getWeaponPresetLabel(room.weaponPreset);
+        modeStack.appendChild(presetBadge);
+      }
+      tdMode.appendChild(modeStack);
 
       const tdMap = document.createElement('td');
       tdMap.className = 'room-map-name';
@@ -953,7 +1341,13 @@ export class LobbyView {
 
       const tdLimit = document.createElement('td');
       tdLimit.className = 'tabular';
-      tdLimit.textContent = `${room.scoreLimit} 击杀 · ${Math.round(room.timeLimitSec / 60)}分`;
+      if (room.mode === 'defuse') {
+        tdLimit.textContent = `${room.scoreLimit} 胜局`;
+      } else if (room.mode === 'gungame') {
+        tdLimit.textContent = `${room.scoreLimit} 级`;
+      } else {
+        tdLimit.textContent = `${room.scoreLimit} 杀 · ${Math.round(room.timeLimitSec / 60)}分`;
+      }
 
       const tdActions = document.createElement('td');
       const actWrap = document.createElement('div');
@@ -967,12 +1361,13 @@ export class LobbyView {
         });
       };
 
-      if (room.mode === 'tdm') {
+      if (room.mode === 'tdm' || room.mode === 'defuse') {
         const ctBtn = document.createElement('button');
         ctBtn.type = 'button';
         ctBtn.className = 'mc-btn mc-btn-sm mc-btn-ct';
         ctBtn.dataset.testid = 'join-ct-btn';
-        ctBtn.textContent = '加入 CT';
+        ctBtn.textContent = 'CT';
+        ctBtn.title = '加入 CT 蓝方';
         ctBtn.disabled = isFull || !this.connected;
         ctBtn.addEventListener('click', () => joinWithTeam('ct'));
 
@@ -980,7 +1375,8 @@ export class LobbyView {
         tBtn.type = 'button';
         tBtn.className = 'mc-btn mc-btn-sm mc-btn-t';
         tBtn.dataset.testid = 'join-t-btn';
-        tBtn.textContent = '加入 T';
+        tBtn.textContent = 'T';
+        tBtn.title = '加入 T 橙方';
         tBtn.disabled = isFull || !this.connected;
         tBtn.addEventListener('click', () => joinWithTeam('t'));
 
@@ -994,15 +1390,24 @@ export class LobbyView {
 
         actWrap.append(ctBtn, tBtn, autoBtn);
       } else {
-        const ffaBtn = document.createElement('button');
-        ffaBtn.type = 'button';
-        ffaBtn.className = 'mc-btn mc-btn-sm mc-btn-ffa';
-        ffaBtn.dataset.testid = 'join-room-btn';
-        ffaBtn.textContent = isFull ? '已满' : '加入房间';
-        ffaBtn.disabled = isFull || !this.connected;
-        ffaBtn.addEventListener('click', () => joinWithTeam('ffa'));
-        actWrap.appendChild(ffaBtn);
+        const joinBtn = document.createElement('button');
+        joinBtn.type = 'button';
+        joinBtn.className = 'mc-btn mc-btn-sm mc-btn-ffa';
+        joinBtn.dataset.testid = 'join-room-btn';
+        joinBtn.textContent = isFull ? '已满' : '加入房间';
+        joinBtn.disabled = isFull || !this.connected;
+        joinBtn.addEventListener('click', () => joinWithTeam('ffa'));
+        actWrap.appendChild(joinBtn);
       }
+
+      const specBtn = document.createElement('button');
+      specBtn.type = 'button';
+      specBtn.className = 'mc-btn mc-btn-sm mc-btn-spec';
+      specBtn.dataset.testid = 'join-spec-btn';
+      specBtn.textContent = '观战';
+      specBtn.disabled = isFull || !this.connected;
+      specBtn.addEventListener('click', () => joinWithTeam('spec'));
+      actWrap.appendChild(specBtn);
 
       tdActions.appendChild(actWrap);
       tr.append(tdName, tdMode, tdMap, tdPlayers, tdLimit, tdActions);

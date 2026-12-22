@@ -5,25 +5,43 @@ import {
   EYE_CROUCH_HEIGHT,
   EYE_HEIGHT,
   GRAVITY,
+  GUN_GAME_LADDER,
   JUMP_SPEED,
+  KEVLAR_HELMET_PRICE,
+  KEVLAR_PRICE,
   MAP_LIST,
+  MAP_MINI_AWP_ARENA,
   MAP_MINI_DUST2,
+  MAP_MINI_INFERNO,
   MAP_MINI_WAREHOUSE,
+  MAX_MONEY,
   PLAYER_CROUCH_HEIGHT,
   PLAYER_HEIGHT,
   PLAYER_RADIUS,
+  START_MONEY,
   STEP_HEIGHT,
   WEAPONS,
+  WEAPON_LIST,
+  WEAPON_PRESETS,
+  calculateDamageWithArmor,
+  getBombSiteAt,
+  getCalloutAt,
   getEyePosition,
   getForwardHorizontal,
   getLookDirection,
   getPlayerHitboxes,
   getRightHorizontal,
+  getSprayOffset,
+  getSprayStepDelta,
   hasLineOfSight,
+  isInBuyZone,
+  isPointInSmoke,
   isPointSupported,
   isPositionClear,
+  isSlotAllowedByPreset,
   raycastMap,
   raycastPlayers,
+  segmentIntersectsSmoke,
   stepGrenade,
   stepPlayerPhysics,
   type GrenadePhysicsState,
@@ -87,14 +105,30 @@ function makePlayer(overrides: Partial<PlayerPhysicsState> = {}): PlayerPhysicsS
   };
 }
 
-describe('Weapon definitions sanity', () => {
-  it('defines all CS slots and balanced stats', () => {
+describe('Weapon definitions, armor, spray patterns, and presets', () => {
+  it('defines all CS slots (1..7), new v2 weapons, economy fields, and balanced stats', () => {
     expect(WEAPONS.ak47.headDamage).toBeGreaterThanOrEqual(100);
     expect(WEAPONS.awp.damage).toBeGreaterThanOrEqual(100);
     expect(WEAPONS.awp.canScope).toBe(true);
     expect(WEAPONS.awp.scopeFov).toBe(25);
     expect(WEAPONS.m4a1.fireRateRpm).toBeGreaterThan(WEAPONS.ak47.fireRateRpm);
     expect(WEAPONS.m4a1.baseSpread).toBeLessThan(WEAPONS.ak47.baseSpread);
+
+    // New SMGs & Shotguns
+    expect(WEAPONS.mp5.slot).toBe(1);
+    expect(WEAPONS.mp5.price).toBe(1500);
+    expect(WEAPONS.mp5.killReward).toBe(600);
+    expect(WEAPONS.mp5.moveSpeedMult).toBeGreaterThan(WEAPONS.ak47.moveSpeedMult);
+    expect(WEAPONS.p90.magSize).toBe(50);
+    expect(WEAPONS.p90.price).toBe(2350);
+    expect(WEAPONS.nova.pellets).toBe(8);
+    expect(WEAPONS.nova.price).toBe(1050);
+    expect(WEAPONS.nova.killReward).toBe(900);
+    expect(WEAPONS.xm1014.pellets).toBe(6);
+    expect(WEAPONS.xm1014.price).toBe(2000);
+    expect(WEAPONS.xm1014.killReward).toBe(900);
+
+    // Knife, HE, Flash, Smoke, C4
     expect(WEAPONS.knife.kind).toBe('melee');
     expect(WEAPONS.knife.range).toBeCloseTo(2.4, 2);
     expect(WEAPONS.he.fuseTimeSec).toBeCloseTo(1.8, 2);
@@ -103,6 +137,136 @@ describe('Weapon definitions sanity', () => {
     expect(WEAPONS.flash.fuseTimeSec).toBeCloseTo(1.5, 2);
     expect(WEAPONS.flash.blastRadius).toBeCloseTo(14, 2);
     expect(WEAPONS.flash.maxBlindDurationSec).toBeCloseTo(3.2, 2);
+    expect(WEAPONS.smoke.slot).toBe(6);
+    expect(WEAPONS.smoke.fuseTimeSec).toBeCloseTo(1.5, 2);
+    expect(WEAPONS.smoke.smokeRadius).toBeCloseTo(4.5, 2);
+    expect(WEAPONS.smoke.smokeDurationSec).toBe(15);
+    expect(WEAPONS.smoke.price).toBe(300);
+    expect(WEAPONS.c4.slot).toBe(7);
+    expect(WEAPONS.c4.kind).toBe('c4');
+    expect(WEAPONS.c4.price).toBe(0);
+
+    // All weapons have valid armorPen, pellets >= 1, and economy constants
+    for (const w of WEAPON_LIST) {
+      expect(w.armorPen).toBeGreaterThan(0);
+      expect(w.armorPen).toBeLessThanOrEqual(1);
+      expect(w.pellets).toBeGreaterThanOrEqual(1);
+      expect(w.price).toBeGreaterThanOrEqual(0);
+    }
+    expect(KEVLAR_PRICE).toBe(650);
+    expect(KEVLAR_HELMET_PRICE).toBe(1000);
+    expect(START_MONEY).toBe(800);
+    expect(MAX_MONEY).toBe(16000);
+  });
+
+  it('defines a complete Gun Game ladder and valid weapon presets', () => {
+    expect(GUN_GAME_LADDER.length).toBeGreaterThanOrEqual(8);
+    expect(GUN_GAME_LADDER[GUN_GAME_LADDER.length - 1]).toBe('knife');
+    for (const id of GUN_GAME_LADDER) {
+      expect(WEAPONS[id]).toBeDefined();
+    }
+
+    expect(isSlotAllowedByPreset('all', 6)).toBe(true);
+    expect(isSlotAllowedByPreset('awp_only', 1)).toBe(true);
+    expect(isSlotAllowedByPreset('awp_only', 2)).toBe(false);
+    expect(isSlotAllowedByPreset('awp_only', 3)).toBe(true);
+    expect(WEAPON_PRESETS.awp_only.forcedPrimary).toBe('awp');
+    expect(isSlotAllowedByPreset('pistol_only', 1)).toBe(false);
+    expect(isSlotAllowedByPreset('pistol_only', 2)).toBe(true);
+    expect(isSlotAllowedByPreset('knife_only', 3)).toBe(true);
+    expect(isSlotAllowedByPreset('knife_only', 1)).toBe(false);
+  });
+
+  it('calculates armor & helmet damage reduction accurately', () => {
+    // Unarmored takes full damage with 0 armor loss
+    expect(calculateDamageWithArmor(36, false, 0.775, 0, false)).toEqual({
+      hpDamage: 36,
+      armorLoss: 0,
+    });
+
+    // Kevlar without helmet mitigates body shot, does NOT mitigate headshot
+    const bodyArmored = calculateDamageWithArmor(36, false, WEAPONS.ak47.armorPen, 100, false);
+    expect(bodyArmored.hpDamage).toBeLessThan(36);
+    expect(bodyArmored.armorLoss).toBeGreaterThan(0);
+
+    const headNoHelmet = calculateDamageWithArmor(
+      WEAPONS.m4a1.headDamage,
+      true,
+      WEAPONS.m4a1.armorPen,
+      100,
+      false,
+    );
+    expect(headNoHelmet).toEqual({ hpDamage: WEAPONS.m4a1.headDamage, armorLoss: 0 });
+
+    // Helmeted headshots: AK-47, AWP, Deagle still 1-tap (>=100); M4A1 & USP reduced (<100)
+    expect(
+      calculateDamageWithArmor(WEAPONS.ak47.headDamage, true, WEAPONS.ak47.armorPen, 100, true)
+        .hpDamage,
+    ).toBeGreaterThanOrEqual(100);
+    expect(
+      calculateDamageWithArmor(WEAPONS.awp.headDamage, true, WEAPONS.awp.armorPen, 100, true)
+        .hpDamage,
+    ).toBeGreaterThanOrEqual(100);
+    expect(
+      calculateDamageWithArmor(WEAPONS.deagle.headDamage, true, WEAPONS.deagle.armorPen, 100, true)
+        .hpDamage,
+    ).toBeGreaterThanOrEqual(100);
+
+    const m4HelmetHs = calculateDamageWithArmor(
+      WEAPONS.m4a1.headDamage,
+      true,
+      WEAPONS.m4a1.armorPen,
+      100,
+      true,
+    );
+    expect(m4HelmetHs.hpDamage).toBeLessThan(100);
+    expect(m4HelmetHs.hpDamage).toBeGreaterThan(75);
+    expect(m4HelmetHs.armorLoss).toBeGreaterThan(0);
+
+    // Partial armor spills unabsorbed damage back to HP
+    const lowArmor = calculateDamageWithArmor(100, false, 0.5, 5, true);
+    expect(lowArmor.armorLoss).toBe(5);
+    expect(lowArmor.hpDamage).toBe(90);
+  });
+
+  it('produces deterministic controllable spray patterns', () => {
+    // Shot 0 is pinpoint (0, 0) for all weapons
+    for (const w of WEAPON_LIST) {
+      expect(getSprayOffset(w.id, 0)).toEqual({ pitchOffsetRad: 0, yawOffsetRad: 0 });
+    }
+
+    // Determinism across repeated calls
+    expect(getSprayOffset('ak47', 10)).toEqual(getSprayOffset('ak47', 10));
+
+    // AK-47 climbs upward then sweeps left (+yaw) and right (-yaw)
+    const ak4 = getSprayOffset('ak47', 4);
+    const ak11 = getSprayOffset('ak47', 11);
+    const ak18 = getSprayOffset('ak47', 18);
+    expect(ak4.pitchOffsetRad).toBeGreaterThan(0.04);
+    expect(ak11.yawOffsetRad).toBeGreaterThan(0.02);
+    expect(ak18.yawOffsetRad).toBeLessThan(-0.02);
+
+    // M4A1-S spray climb is tighter than AK-47
+    expect(getSprayOffset('m4a1', 10).pitchOffsetRad).toBeLessThan(
+      getSprayOffset('ak47', 10).pitchOffsetRad,
+    );
+
+    // Step delta telescopes back to cumulative offset
+    let accPitch = 0;
+    let accYaw = 0;
+    for (let i = 0; i <= 12; i++) {
+      const d = getSprayStepDelta('ak47', i);
+      accPitch += d.pitchOffsetRad;
+      accYaw += d.yawOffsetRad;
+    }
+    const ak12 = getSprayOffset('ak47', 12);
+    expect(accPitch).toBeCloseTo(ak12.pitchOffsetRad, 6);
+    expect(accYaw).toBeCloseTo(ak12.yawOffsetRad, 6);
+
+    // Melee/grenades/C4 have zero spray
+    expect(getSprayOffset('knife', 5)).toEqual({ pitchOffsetRad: 0, yawOffsetRad: 0 });
+    expect(getSprayOffset('smoke', 3)).toEqual({ pitchOffsetRad: 0, yawOffsetRad: 0 });
+    expect(getSprayOffset('c4', 2)).toEqual({ pitchOffsetRad: 0, yawOffsetRad: 0 });
   });
 });
 
@@ -206,10 +370,47 @@ describe('Map geometry and spawn validation', () => {
           expect(next.y, `${map.id} ${label} y drift`).toBeCloseTo(s.y, 4);
         }
       });
+      it('has valid A and B bomb sites, buy zones covering spawns, and callouts', () => {
+        expect(map.bombSites).toBeDefined();
+        expect(map.bombSites!.length).toBe(2);
+        const siteIds = new Set(map.bombSites!.map((s) => s.id));
+        expect(siteIds.has('A')).toBe(true);
+        expect(siteIds.has('B')).toBe(true);
+
+        for (const site of map.bombSites!) {
+          expect(site.radius).toBeGreaterThan(0);
+          expect(site.max.x).toBeGreaterThan(site.min.x);
+          expect(site.max.y).toBeGreaterThan(site.min.y);
+          expect(site.max.z).toBeGreaterThan(site.min.z);
+          expect(site.min.x).toBeGreaterThanOrEqual(map.bounds.minX);
+          expect(site.max.x).toBeLessThanOrEqual(map.bounds.maxX);
+          expect(site.min.z).toBeGreaterThanOrEqual(map.bounds.minZ);
+          expect(site.max.z).toBeLessThanOrEqual(map.bounds.maxZ);
+          expect(getBombSiteAt(map, site.center)?.id).toBe(site.id);
+        }
+
+        expect(map.buyZones).toBeDefined();
+        for (const s of map.spawns.ct) {
+          expect(isInBuyZone(map, 'ct', s), `${map.id} CT spawn outside buy zone`).toBe(true);
+        }
+        for (const s of map.spawns.t) {
+          expect(isInBuyZone(map, 't', s), `${map.id} T spawn outside buy zone`).toBe(true);
+        }
+
+        expect(map.callouts && map.callouts.length).toBeGreaterThan(0);
+        expect(getCalloutAt(map, map.spawns.ct[0])).not.toBeNull();
+      });
     });
   }
 
-  it('allows walking smoothly up stepped stairs on both mini_dust2 and mini_warehouse', () => {
+  it('includes all 4 maps and allows walking smoothly up stepped stairs on every map', () => {
+    expect(MAP_LIST.map((m) => m.id)).toEqual([
+      'mini_dust2',
+      'mini_warehouse',
+      'mini_inferno',
+      'mini_awp_arena',
+    ]);
+
     // Mini Dust2: climb A-Long ramp from z=-6.5 northward onto A-Site (y=1.6) at x=22
     let dustPlayer = makePlayer({ x: 22, y: 0, z: -6.5, yaw: 0 });
     for (let i = 0; i < 90; i++) {
@@ -265,6 +466,47 @@ describe('Map geometry and spawn validation', () => {
     expect(whPlayer.y).toBeCloseTo(2.0, 2);
     expect(whPlayer.z).toBeGreaterThan(-6.5);
     expect(whPlayer.onGround).toBe(true);
+
+    // Mini Inferno: climb Apartments south stairs from z=10.5 northward onto 2nd-floor balcony (y=1.6) at x=23.5
+    let infPlayer = makePlayer({ x: 23.5, y: 0, z: 10.5, yaw: 0 });
+    for (let i = 0; i < 95; i++) {
+      infPlayer = stepPlayerPhysics(
+        infPlayer,
+        idleInput({ forward: 1, yaw: 0 }),
+        1 / 60,
+        MAP_MINI_INFERNO,
+      );
+    }
+    expect(infPlayer.y).toBeCloseTo(1.6, 2);
+    expect(infPlayer.z).toBeLessThan(6.0);
+    expect(infPlayer.onGround).toBe(true);
+
+    // Mini AWP Arena: climb West bridge stairs eastward (yaw = -PI/2 -> +X) onto bridge (y=2.4)
+    let awpBridgePlayer = makePlayer({ x: -15.8, y: 0, z: 0, yaw: -Math.PI / 2 });
+    for (let i = 0; i < 120; i++) {
+      awpBridgePlayer = stepPlayerPhysics(
+        awpBridgePlayer,
+        idleInput({ forward: 1, yaw: -Math.PI / 2 }),
+        1 / 60,
+        MAP_MINI_AWP_ARENA,
+      );
+    }
+    expect(awpBridgePlayer.y).toBeCloseTo(2.4, 2);
+    expect(awpBridgePlayer.x).toBeGreaterThan(-9.5);
+    expect(awpBridgePlayer.onGround).toBe(true);
+
+    // Mini AWP Arena: walk cleanly through the center underpass (z = 4 -> -4 at x = 0, clearance 2.05m)
+    let underpassPlayer = makePlayer({ x: 0, y: 0, z: 4.0, yaw: 0 });
+    for (let i = 0; i < 100; i++) {
+      underpassPlayer = stepPlayerPhysics(
+        underpassPlayer,
+        idleInput({ forward: 1, yaw: 0 }),
+        1 / 60,
+        MAP_MINI_AWP_ARENA,
+      );
+    }
+    expect(underpassPlayer.y).toBeCloseTo(0, 3);
+    expect(underpassPlayer.z).toBeLessThan(-3.5);
   });
 });
 
@@ -569,5 +811,17 @@ describe('Grenade bounce physics and line of sight', () => {
     expect(hasLineOfSight({ x: 0, y: 1.5, z: 5 }, { x: 0, y: 1.5, z: -5 }, map)).toBe(false);
     expect(hasLineOfSight({ x: 4, y: 1.5, z: 5 }, { x: 4, y: 1.5, z: -5 }, map)).toBe(true);
     expect(hasLineOfSight({ x: 0, y: 3.5, z: 5 }, { x: 0, y: 3.5, z: -5 }, map)).toBe(true);
+  });
+
+  it('detects point and sightline intersection with active smoke volumes', () => {
+    const smokes = [{ x: 0, y: 0, z: 0, radius: 4.5 }];
+    expect(isPointInSmoke({ x: 1, y: 1.5, z: 1 }, smokes)).toBe(true);
+    expect(isPointInSmoke({ x: 10, y: 1.5, z: 0 }, smokes)).toBe(false);
+    expect(
+      segmentIntersectsSmoke({ x: 0, y: 1.5, z: 10 }, { x: 0, y: 1.5, z: -10 }, smokes),
+    ).toBe(true);
+    expect(
+      segmentIntersectsSmoke({ x: 8, y: 1.5, z: 10 }, { x: 8, y: 1.5, z: -10 }, smokes),
+    ).toBe(false);
   });
 });

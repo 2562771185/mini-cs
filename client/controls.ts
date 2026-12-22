@@ -22,6 +22,12 @@ export interface ControlsCallbacks {
   onScopeChange?: (scoped: boolean) => void;
   onSlotSelected?: (slot: WeaponSlot) => void;
   onTouchCrouchChange?: (crouched: boolean) => void;
+  onRadioToggle?: () => void;
+  /** Triggered when Digit1..Digit7 is pressed while radio menu is open (index 0..6). */
+  onRadioShortcut?: (index: number) => void;
+  /** Triggered when spectating and clicking left/right mouse or pressing Space. */
+  onSpectateStep?: (dir: 'next' | 'prev') => void;
+  onInspectTriggered?: () => void;
 }
 
 function isEditableElement(el: Element | null): boolean {
@@ -48,6 +54,8 @@ export class ControlsManager {
   private uiOverlayOpen = false;
   private pointerLocked = false;
   private touchMode = false;
+  private radioMenuOpen = false;
+  private spectating = false;
 
   private yaw = 0;
   private pitch = 0;
@@ -59,6 +67,7 @@ export class ControlsManager {
   private bufferedTouchFire = false;
   private bufferedTouchJump = false;
   private bufferedReload = false;
+  private bufferedInspect = false;
   private bufferedSwitchSlot: WeaponSlot | 0 = 0;
 
   // Continuous / toggle touch input state
@@ -68,6 +77,7 @@ export class ControlsManager {
   private touchFiring = false;
   private touchJumping = false;
   private touchCrouched = false;
+  private touchUsing = false;
 
   private activeSlot: WeaponSlot = 1;
   private previousSlot: WeaponSlot = 2;
@@ -107,12 +117,30 @@ export class ControlsManager {
     }
   }
 
-  /** Mark whether a modal overlay (pause menu, loadout menu, or chat input) is open. */
+  /** Mark whether a modal overlay (pause menu, loadout/buy menu, or chat input) is open. */
   setUiOverlayOpen(open: boolean): void {
     this.uiOverlayOpen = open;
     if (open) {
       this.releaseAllInputs();
     }
+  }
+
+  /** Mark whether the tactical radio menu is currently open (intercepts Digit1..Digit7). */
+  setRadioMenuOpen(open: boolean): void {
+    this.radioMenuOpen = Boolean(open);
+  }
+
+  isRadioMenuOpen(): boolean {
+    return this.radioMenuOpen;
+  }
+
+  /** Mark whether the local player is currently spectating (dead in defuse or spec team). */
+  setSpectating(spectating: boolean): void {
+    this.spectating = Boolean(spectating);
+  }
+
+  isSpectating(): boolean {
+    return this.spectating;
   }
 
   /** Enable/disable mobile touch-control mode (allows gameplay sampling without Pointer Lock). */
@@ -204,7 +232,17 @@ export class ControlsManager {
     this.requestSlotSwitch(slot);
   }
 
-  /** Reset all continuous and buffered touch inputs (joystick, fire, jump, crouch). */
+  setTouchUse(using: boolean): void {
+    this.touchUsing = Boolean(using);
+  }
+
+  triggerTouchInspect(): void {
+    if (!this.gameplayActive || this.uiOverlayOpen) return;
+    this.bufferedInspect = true;
+    this.callbacks.onInspectTriggered?.();
+  }
+
+  /** Reset all continuous and buffered touch inputs (joystick, fire, jump, crouch, use). */
   resetTouchInputs(): void {
     this.touchForward = 0;
     this.touchRight = 0;
@@ -213,6 +251,8 @@ export class ControlsManager {
     this.bufferedTouchFire = false;
     this.touchJumping = false;
     this.bufferedTouchJump = false;
+    this.touchUsing = false;
+    this.bufferedInspect = false;
     this.setTouchCrouch(false);
   }
 
@@ -260,10 +300,16 @@ export class ControlsManager {
     return this.pitch;
   }
 
-  /** Apply visual/aim recoil kick (pitchKick > 0 kicks upward). */
+  /** Apply incremental recoil kick from deterministic spray pattern (pitchDeltaRad > 0 kicks up). */
+  applyRecoilKick(pitchDeltaRad: number, yawDeltaRad: number): void {
+    if (!Number.isFinite(pitchDeltaRad) || !Number.isFinite(yawDeltaRad)) return;
+    this.pitch = clampPitch(this.pitch + pitchDeltaRad);
+    this.yaw = normalizeYaw(this.yaw + yawDeltaRad);
+  }
+
+  /** Alias for `applyRecoilKick` kept for backward compatibility. */
   applyRecoil(pitchKick: number, yawKick: number): void {
-    this.pitch = clampPitch(this.pitch + pitchKick);
-    this.yaw = normalizeYaw(this.yaw + yawKick);
+    this.applyRecoilKick(pitchKick, yawKick);
   }
 
   isScoped(): boolean {
@@ -331,6 +377,7 @@ export class ControlsManager {
     this.mouseLeftDown = false;
     this.bufferedFireClick = false;
     this.bufferedReload = false;
+    this.bufferedInspect = false;
     this.bufferedSwitchSlot = 0;
     this.resetTouchInputs();
     if (this.scoreboardOpen) {
@@ -342,7 +389,7 @@ export class ControlsManager {
   /**
    * Sample current inputs into a deterministic `InputPacket` for a simulation tick.
    * Supports both desktop Pointer Lock mode and mobile touch mode (without Pointer Lock).
-   * Consumes buffered edge triggers (click fire, jump tap, reload, slot switch) so brief presses are never lost.
+   * Consumes buffered edge triggers (click fire, jump tap, reload, inspect, slot switch).
    */
   sampleInput(dt: number): InputPacket {
     this.seq += 1;
@@ -358,6 +405,8 @@ export class ControlsManager {
     let walk = false;
     let fire = false;
     let reload = false;
+    let use = false;
+    let inspect = false;
     let switchSlot: WeaponSlot | 0 = 0;
 
     if (canControl) {
@@ -377,6 +426,9 @@ export class ControlsManager {
         if (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) {
           walk = true;
         }
+        if (this.keys.has('KeyE')) {
+          use = true;
+        }
         if (this.mouseLeftDown) {
           fire = true;
         }
@@ -389,10 +441,12 @@ export class ControlsManager {
         if (this.touchCrouched) crouch = true;
         if (this.touchWalk) walk = true;
         if (this.touchFiring || this.bufferedTouchFire) fire = true;
+        if (this.touchUsing) use = true;
       }
 
       if (this.bufferedFireClick) fire = true;
       reload = this.bufferedReload;
+      inspect = this.bufferedInspect;
       switchSlot = this.bufferedSwitchSlot;
     }
 
@@ -400,6 +454,7 @@ export class ControlsManager {
     this.bufferedTouchFire = false;
     this.bufferedTouchJump = false;
     this.bufferedReload = false;
+    this.bufferedInspect = false;
     this.bufferedSwitchSlot = 0;
 
     return {
@@ -416,6 +471,8 @@ export class ControlsManager {
       scope: this.scoped && this.currentWeaponCanScope,
       reload,
       switchSlot,
+      use,
+      inspect,
     };
   }
 
@@ -469,7 +526,30 @@ export class ControlsManager {
   };
 
   private readonly onMouseDown = (e: MouseEvent): void => {
-    if (!this.gameplayActive || !this.pointerLocked || this.uiOverlayOpen) return;
+    if (!this.gameplayActive || this.uiOverlayOpen) return;
+
+    // Spectate target cycling via left/right click when spectating
+    if (this.spectating && !this.touchMode) {
+      const targetNode = e.target as Node | null;
+      const inViewport =
+        this.pointerLocked ||
+        (targetNode !== null &&
+          (targetNode === this.targetEl ||
+            (typeof this.targetEl.contains === 'function' && this.targetEl.contains(targetNode))));
+      if (inViewport) {
+        if (e.button === 0) {
+          this.callbacks.onSpectateStep?.('next');
+          return;
+        }
+        if (e.button === 2) {
+          e.preventDefault();
+          this.callbacks.onSpectateStep?.('prev');
+          return;
+        }
+      }
+    }
+
+    if (!this.pointerLocked) return;
 
     if (e.button === 0) {
       this.mouseLeftDown = true;
@@ -489,11 +569,13 @@ export class ControlsManager {
   };
 
   private readonly onWheel = (e: WheelEvent): void => {
-    if (!this.gameplayActive || !this.pointerLocked || this.uiOverlayOpen) return;
+    if (!this.gameplayActive || !this.pointerLocked || this.uiOverlayOpen || this.spectating) return;
     if (Math.abs(e.deltaY) < 4) return;
     const dir = e.deltaY > 0 ? 1 : -1;
-    const nextIdx = ((((this.activeSlot - 1 + dir) % 5) + 5) % 5) + 1;
-    this.requestSlotSwitch(nextIdx as WeaponSlot);
+    const cycleCount = 6;
+    const currentIdx = Math.min(this.activeSlot, cycleCount) - 1;
+    const nextSlot = ((((currentIdx + dir) % cycleCount) + cycleCount) % cycleCount) + 1;
+    this.requestSlotSwitch(nextSlot as WeaponSlot);
   };
 
   private readonly onContextMenu = (e: MouseEvent): void => {
@@ -551,6 +633,30 @@ export class ControlsManager {
       return;
     }
 
+    // Radio menu toggle (Z) when no modal overlay is open
+    if (e.code === 'KeyZ' && !this.uiOverlayOpen && !e.repeat) {
+      e.preventDefault();
+      this.callbacks.onRadioToggle?.();
+      return;
+    }
+
+    // Intercept Digit1..Digit7 when tactical radio menu is open (do NOT switch weapon!)
+    if (this.radioMenuOpen && !this.uiOverlayOpen && !e.repeat) {
+      const radioIdx = this.digitCodeToSlot(e.code);
+      if (radioIdx !== null) {
+        e.preventDefault();
+        this.callbacks.onRadioShortcut?.(radioIdx - 1);
+        return;
+      }
+    }
+
+    // Spectate target switch via Space when spectating
+    if (this.spectating && !this.uiOverlayOpen && e.code === 'Space' && !e.repeat) {
+      e.preventDefault();
+      this.callbacks.onSpectateStep?.('next');
+      return;
+    }
+
     // Only capture movement & combat keys when actively controlling the character
     if (!this.pointerLocked || this.uiOverlayOpen) return;
 
@@ -560,6 +666,8 @@ export class ControlsManager {
       e.code === 'KeyA' ||
       e.code === 'KeyS' ||
       e.code === 'KeyD' ||
+      e.code === 'KeyE' ||
+      e.code === 'KeyF' ||
       e.code === 'ControlLeft' ||
       e.code === 'ControlRight'
     ) {
@@ -574,6 +682,10 @@ export class ControlsManager {
       case 'KeyR':
         this.bufferedReload = true;
         this.setScoped(false);
+        break;
+      case 'KeyF':
+        this.bufferedInspect = true;
+        this.callbacks.onInspectTriggered?.();
         break;
       case 'Digit1':
         this.requestSlotSwitch(1);
@@ -590,11 +702,38 @@ export class ControlsManager {
       case 'Digit5':
         this.requestSlotSwitch(5);
         break;
+      case 'Digit6':
+        this.requestSlotSwitch(6);
+        break;
+      case 'Digit7':
+        this.requestSlotSwitch(7);
+        break;
       case 'KeyQ':
         this.requestSlotSwitch(this.previousSlot);
         break;
     }
   };
+
+  private digitCodeToSlot(code: string): WeaponSlot | null {
+    switch (code) {
+      case 'Digit1':
+        return 1;
+      case 'Digit2':
+        return 2;
+      case 'Digit3':
+        return 3;
+      case 'Digit4':
+        return 4;
+      case 'Digit5':
+        return 5;
+      case 'Digit6':
+        return 6;
+      case 'Digit7':
+        return 7;
+      default:
+        return null;
+    }
+  }
 
   private readonly onKeyUp = (e: KeyboardEvent): void => {
     this.keys.delete(e.code);

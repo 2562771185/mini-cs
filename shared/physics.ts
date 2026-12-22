@@ -814,6 +814,62 @@ export function hasLineOfSight(a: Vec3, b: Vec3, map: MapDef): boolean {
   return hit === null || hit.distance >= dist - 1e-4;
 }
 
+export interface SmokeVolume {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+}
+
+/** Check if a point lies inside any active smoke cloud sphere. */
+export function isPointInSmoke(point: Vec3, smokes: readonly SmokeVolume[]): boolean {
+  for (let i = 0; i < smokes.length; i++) {
+    const s = smokes[i];
+    const dx = point.x - s.x;
+    const dy = point.y - (s.y + s.radius * 0.45);
+    const dz = point.z - s.z;
+    if (dx * dx + dy * dy + dz * dz <= s.radius * s.radius) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Check if line segment [a, b] intersects any active smoke cloud sphere (vision occlusion). */
+export function segmentIntersectsSmoke(
+  a: Vec3,
+  b: Vec3,
+  smokes: readonly SmokeVolume[],
+): boolean {
+  const abX = b.x - a.x;
+  const abY = b.y - a.y;
+  const abZ = b.z - a.z;
+  const abLenSq = abX * abX + abY * abY + abZ * abZ;
+  if (abLenSq < 1e-8) return isPointInSmoke(a, smokes);
+
+  for (let i = 0; i < smokes.length; i++) {
+    const s = smokes[i];
+    const cx = s.x;
+    const cy = s.y + s.radius * 0.45;
+    const cz = s.z;
+    const t = clamp(
+      ((cx - a.x) * abX + (cy - a.y) * abY + (cz - a.z) * abZ) / abLenSq,
+      0,
+      1,
+    );
+    const px = a.x + abX * t;
+    const py = a.y + abY * t;
+    const pz = a.z + abZ * t;
+    const dx = px - cx;
+    const dy = py - cy;
+    const dz = pz - cz;
+    if (dx * dx + dy * dy + dz * dz <= s.radius * s.radius) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Pure deterministic grenade physics step with gravity, surface bounce,
  * restitution damping, tangential friction, and zero tunneling via swept Minkowski AABB checks.

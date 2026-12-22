@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { MapDef, Vec3 } from '../../shared/maps';
 import { clampPitch, EYE_CROUCH_HEIGHT, EYE_HEIGHT } from '../../shared/physics';
-import type { GameMode, GrenadeSnapshot, Team } from '../../shared/protocol';
+import type { BombSnapshot, GameMode, GrenadeSnapshot, SmokeSnapshot, Team } from '../../shared/protocol';
 import { DEFAULT_FOV, type WeaponId } from '../../shared/weapons';
 import { EffectsManager } from './effects';
 import { buildMap, type BuiltMap } from './mapBuilder';
@@ -228,6 +228,12 @@ export class SceneManager {
     this.viewmodel.triggerFire(weaponId);
   }
 
+  /** Trigger smooth CS-style 2.1s first-person weapon inspect showcase animation. */
+  triggerInspect(): void {
+    if (this.disposed) return;
+    this.viewmodel.triggerInspect();
+  }
+
   /** Sync interpolated remote players, creating/updating/removing articulated character meshes. */
   syncRemotePlayers(
     players: InterpolatedPlayerRenderState[],
@@ -240,6 +246,7 @@ export class SceneManager {
     const seenIds = new Set<string>();
     for (let i = 0; i < players.length; i++) {
       const p = players[i];
+      if (p.team === 'spec') continue;
       seenIds.add(p.id);
 
       let visual = this.remotePlayers.get(p.id);
@@ -252,7 +259,7 @@ export class SceneManager {
       visual.update(p, localTeam, mode, dt);
     }
 
-    // Remove disconnected players
+    // Remove disconnected or now-spectating players
     for (const [id, visual] of this.remotePlayers.entries()) {
       if (!seenIds.has(id)) {
         this.playersGroup.remove(visual.root);
@@ -268,6 +275,18 @@ export class SceneManager {
     this.effects.syncGrenades(grenades, this.lastDt);
   }
 
+  /** Sync active multi-layer volumetric smoke clouds (`SmokeSnapshot[]`). */
+  syncSmokes(smokes: SmokeSnapshot[]): void {
+    if (this.disposed) return;
+    this.effects.syncSmokes(smokes);
+  }
+
+  /** Sync 3D dropped/planted/defused ground C4 bomb mesh and blinking LED indicator. */
+  syncBomb(bomb: BombSnapshot | null): void {
+    if (this.disposed) return;
+    this.effects.syncBomb(bomb);
+  }
+
   /** Spawn tracer streak, impact bullet-hole decal (with normal recovery), and spark/hit particles. */
   spawnShotEffect(
     origin: Vec3,
@@ -280,7 +299,14 @@ export class SceneManager {
     if (this.disposed) return;
 
     let effectiveOrigin = origin;
-    if (isLocalShooter && weaponId !== 'knife' && weaponId !== 'he' && weaponId !== 'flash') {
+    if (
+      isLocalShooter &&
+      weaponId !== 'knife' &&
+      weaponId !== 'he' &&
+      weaponId !== 'flash' &&
+      weaponId !== 'smoke' &&
+      weaponId !== 'c4'
+    ) {
       // Offset tracer origin cleanly to bottom-right barrel position in world space
       const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
       const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
@@ -305,6 +331,12 @@ export class SceneManager {
   spawnExplosion(pos: Vec3, kind: 'he' | 'flash'): void {
     if (this.disposed) return;
     this.effects.spawnExplosion(pos, kind);
+  }
+
+  /** Spawn massive C4 bomb detonation fireball, shockwave ring & smoke plume VFX. */
+  spawnC4Explosion(pos: Vec3): void {
+    if (this.disposed) return;
+    this.effects.spawnC4Explosion(pos);
   }
 
   /** Trigger brief red/white damage hit flash on a remote player character mesh. */

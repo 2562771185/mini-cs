@@ -558,11 +558,20 @@ export class RemotePlayerMesh {
   }
 
   triggerMuzzleFlash(weaponId: WeaponId): void {
-    if (weaponId === 'knife' || weaponId === 'he' || weaponId === 'flash') return;
+    if (
+      weaponId === 'knife' ||
+      weaponId === 'he' ||
+      weaponId === 'flash' ||
+      weaponId === 'smoke' ||
+      weaponId === 'c4'
+    ) {
+      return;
+    }
     this.ensureWeapon(weaponId);
-    const suppressed = weaponId === 'm4a1' || weaponId === 'usp';
+    const suppressed = weaponId === 'm4a1' || weaponId === 'usp' || weaponId === 'mp5';
+    const heavy = weaponId === 'awp' || weaponId === 'nova' || weaponId === 'xm1014';
     this.muzzleFlashTimer = suppressed ? 0.035 : 0.06;
-    this.muzzleFlashGroup.scale.setScalar(suppressed ? 0.45 : weaponId === 'awp' ? 1.45 : 1.0);
+    this.muzzleFlashGroup.scale.setScalar(suppressed ? 0.45 : heavy ? 1.45 : 1.0);
     this.muzzleFlashGroup.rotation.z = Math.random() * Math.PI * 2;
     this.muzzleFlashGroup.visible = true;
   }
@@ -685,8 +694,14 @@ export class RemotePlayerMesh {
       }
     }
 
-    // Floating nametag + HP bar visible ONLY for living teammates in TDM!
-    const showTeammateTag = mode === 'tdm' && state.team === localTeam && state.alive;
+    // Floating nametag + HP bar visible ONLY for living teammates in team modes (TDM & Defuse)!
+    const isTeamMode = mode === 'tdm' || mode === 'defuse';
+    const showTeammateTag =
+      isTeamMode &&
+      localTeam !== 'spec' &&
+      localTeam !== 'ffa' &&
+      state.team === localTeam &&
+      state.alive;
     this.nametagSprite.visible = showTeammateTag;
     if (showTeammateTag) {
       this.updateNametagTexture(state.name, state.hp, state.team);

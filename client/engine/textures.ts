@@ -23,6 +23,10 @@ const MATERIAL_SPECS: Record<BoxMaterial, MaterialSpec> = {
   floor_tile: { tileSize: 3.0, roughness: 0.78, metalness: 0.06, bumpScale: 0.025 },
   accent_ct: { tileSize: 2.6, roughness: 0.52, metalness: 0.18, bumpScale: 0.035 },
   accent_t: { tileSize: 2.6, roughness: 0.54, metalness: 0.18, bumpScale: 0.035 },
+  terracotta: { tileSize: 2.0, roughness: 0.84, metalness: 0.03, bumpScale: 0.05 },
+  plaster: { tileSize: 3.2, roughness: 0.9, metalness: 0.0, bumpScale: 0.032 },
+  stone_arch: { tileSize: 2.6, roughness: 0.86, metalness: 0.04, bumpScale: 0.055 },
+  site_floor: { tileSize: 2.8, roughness: 0.78, metalness: 0.08, bumpScale: 0.028 },
 };
 
 const TEX_SIZE = 512;
@@ -561,6 +565,181 @@ function drawAccentBanner(
   addTileableSpeckle(ctx, rng, 1200, 'rgba(255, 255, 255, 0.09)', 'rgba(10, 12, 16, 0.16)', 1, 2.6);
 }
 
+function drawTerracotta(ctx: CanvasRenderingContext2D, rng: () => number): void {
+  const s = TEX_SIZE;
+  ctx.fillStyle = '#9a462c';
+  ctx.fillRect(0, 0, s, s);
+
+  // Overlapping Mediterranean curved clay barrel roof tiles
+  const rows = 8;
+  const cols = 8;
+  const rowH = s / rows;
+  const colW = s / cols;
+
+  for (let r = 0; r < rows; r++) {
+    const y = r * rowH;
+    for (let c = 0; c < cols; c++) {
+      const x = c * colW;
+      const v = (rng() - 0.5) * 26;
+      const red = Math.round(186 + v);
+      const green = Math.round(92 + v * 0.55);
+      const blue = Math.round(60 + v * 0.42);
+
+      // Barrel ridge shading across each curved tile
+      const grad = ctx.createLinearGradient(x, y, x + colW, y);
+      grad.addColorStop(0.0, `rgb(${Math.max(40, red - 34)}, ${Math.max(20, green - 22)}, ${Math.max(15, blue - 16)})`);
+      grad.addColorStop(0.35, `rgb(${Math.min(245, red + 22)}, ${Math.min(200, green + 14)}, ${Math.min(165, blue + 10)})`);
+      grad.addColorStop(0.75, `rgb(${red}, ${green}, ${blue})`);
+      grad.addColorStop(1.0, `rgb(${Math.max(40, red - 40)}, ${Math.max(20, green - 24)}, ${Math.max(15, blue - 18)})`);
+
+      ctx.fillStyle = grad;
+      ctx.fillRect(x + 1, y + 2, colW - 2, rowH - 5);
+
+      // Sunlit upper lip & deep overlapping under-shadow
+      ctx.fillStyle = 'rgba(252, 212, 180, 0.2)';
+      ctx.fillRect(x + 2, y + 2, colW - 4, 4);
+      ctx.fillStyle = 'rgba(52, 18, 10, 0.48)';
+      ctx.fillRect(x, y + rowH - 6, colW, 6);
+    }
+  }
+
+  addTileableSpeckle(ctx, rng, 1900, 'rgba(248, 206, 174, 0.15)', 'rgba(66, 26, 16, 0.2)', 1, 2.8);
+}
+
+function drawPlaster(ctx: CanvasRenderingContext2D, rng: () => number): void {
+  const s = TEX_SIZE;
+  // Warm Mediterranean cream-ochre stucco gradient
+  const baseGrad = ctx.createLinearGradient(0, 0, 0, s);
+  baseGrad.addColorStop(0.0, '#ead8bc');
+  baseGrad.addColorStop(0.65, '#dfc8a6');
+  baseGrad.addColorStop(1.0, '#cfb28b');
+  ctx.fillStyle = baseGrad;
+  ctx.fillRect(0, 0, s, s);
+
+  // Soft mottled sun-baked trowel plaster patches
+  for (let i = 0; i < 48; i++) {
+    const px = rng() * s;
+    const py = rng() * s;
+    const rx = 26 + rng() * 68;
+    const ry = 18 + rng() * 48;
+    const warm = rng() > 0.5;
+    ctx.fillStyle = warm ? 'rgba(255, 245, 224, 0.14)' : 'rgba(166, 128, 86, 0.11)';
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oy = -1; oy <= 1; oy++) {
+        ctx.beginPath();
+        ctx.ellipse(px + ox * s, py + oy * s, rx, ry, rng() * Math.PI, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // Subtle Mediterranean plaster trim band & delicate hairline weathering cracks
+  ctx.fillStyle = 'rgba(154, 122, 86, 0.22)';
+  ctx.fillRect(0, s - 56, s, 4);
+  ctx.fillStyle = 'rgba(255, 248, 232, 0.24)';
+  ctx.fillRect(0, s - 52, s, 3);
+
+  ctx.strokeStyle = 'rgba(122, 94, 64, 0.22)';
+  ctx.lineWidth = 1.5;
+  for (let c = 0; c < 6; c++) {
+    let cx = 40 + rng() * (s - 80);
+    let cy = 40 + rng() * (s - 120);
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    for (let step = 0; step < 5; step++) {
+      cx += (rng() - 0.5) * 28;
+      cy += 10 + rng() * 18;
+      ctx.lineTo(cx, cy);
+    }
+    ctx.stroke();
+  }
+
+  addTileableSpeckle(ctx, rng, 2400, 'rgba(255, 248, 234, 0.16)', 'rgba(136, 106, 74, 0.15)', 1, 2.6);
+}
+
+function drawStoneArch(ctx: CanvasRenderingContext2D, rng: () => number): void {
+  const s = TEX_SIZE;
+  // Deep recessed mortar joints
+  ctx.fillStyle = '#6f675b';
+  ctx.fillRect(0, 0, s, s);
+
+  const rows = 6;
+  const cols = 3;
+  const rowH = s / rows;
+  const colW = s / cols;
+  const mortar = 6;
+
+  for (let r = 0; r < rows; r++) {
+    const stagger = (r % 2) * (colW * 0.5);
+    for (let c = -1; c <= cols; c++) {
+      const bx = c * colW + stagger;
+      const by = r * rowH;
+      const tone = (rng() - 0.5) * 24;
+      const red = Math.round(184 + tone);
+      const green = Math.round(173 + tone * 0.92);
+      const blue = Math.round(156 + tone * 0.84);
+
+      ctx.fillStyle = `rgb(${red}, ${green}, ${blue})`;
+      ctx.fillRect(bx + mortar * 0.5, by + mortar * 0.5, colW - mortar, rowH - mortar);
+
+      // Chiseled dressed-stone bevel highlights & lower shadow
+      ctx.fillStyle = 'rgba(250, 244, 232, 0.28)';
+      ctx.fillRect(bx + mortar * 0.5, by + mortar * 0.5, colW - mortar, 5);
+      ctx.fillRect(bx + mortar * 0.5, by + mortar * 0.5, 4, rowH - mortar);
+
+      ctx.fillStyle = 'rgba(72, 65, 54, 0.32)';
+      ctx.fillRect(bx + mortar * 0.5, by + rowH - mortar * 0.5 - 5, colW - mortar, 5);
+      ctx.fillRect(bx + colW - mortar * 0.5 - 4, by + mortar * 0.5, 4, rowH - mortar);
+    }
+  }
+
+  // Subtle limestone pitting & weathered patina
+  addTileableSpeckle(ctx, rng, 2400, 'rgba(244, 238, 224, 0.16)', 'rgba(84, 78, 66, 0.2)', 1, 3.4);
+  addTileableSpeckle(ctx, rng, 140, 'rgba(118, 126, 98, 0.16)', 'rgba(92, 86, 72, 0.18)', 3, 6);
+}
+
+function drawSiteFloor(ctx: CanvasRenderingContext2D, rng: () => number): void {
+  const s = TEX_SIZE;
+  ctx.fillStyle = '#7b828b';
+  ctx.fillRect(0, 0, s, s);
+
+  // Clean poured tactical concrete tiles with recessed expansion grid
+  const cells = 2;
+  const cell = s / cells;
+  for (let r = 0; r < cells; r++) {
+    for (let c = 0; c < cells; c++) {
+      const shade = (rng() - 0.5) * 10;
+      ctx.fillStyle = `rgb(${Math.round(124 + shade)}, ${Math.round(130 + shade)}, ${Math.round(139 + shade)})`;
+      ctx.fillRect(c * cell + 4, r * cell + 4, cell - 8, cell - 8);
+    }
+  }
+
+  // Crisp concrete expansion joints
+  ctx.fillStyle = '#4e545e';
+  for (let i = 0; i <= cells; i++) {
+    ctx.fillRect(i * cell - 2.5, 0, 5, s);
+    ctx.fillRect(0, i * cell - 2.5, s, 5);
+  }
+
+  // Subtle tactical bombsite corner accent ticks (warm amber/red industrial stencil)
+  ctx.fillStyle = 'rgba(224, 152, 58, 0.42)';
+  for (let r = 0; r < cells; r++) {
+    for (let c = 0; c < cells; c++) {
+      const x = c * cell + 14;
+      const y = r * cell + 14;
+      ctx.fillRect(x, y, 22, 4);
+      ctx.fillRect(x, y, 4, 22);
+    }
+  }
+
+  // Faint center tactical cross alignment mark
+  ctx.fillStyle = 'rgba(232, 92, 68, 0.24)';
+  ctx.fillRect(s * 0.5 - 24, s * 0.5 - 3, 48, 6);
+  ctx.fillRect(s * 0.5 - 3, s * 0.5 - 24, 6, 48);
+
+  addTileableSpeckle(ctx, rng, 2100, 'rgba(226, 232, 240, 0.13)', 'rgba(46, 52, 60, 0.16)', 1, 2.8);
+}
+
 function generateDiffuseCanvas(mat: BoxMaterial): HTMLCanvasElement {
   const { canvas, ctx } = makeCanvas(TEX_SIZE);
   const rng = createRng(hashSeed(`mini-cs-tex-${mat}`));
@@ -595,6 +774,18 @@ function generateDiffuseCanvas(mat: BoxMaterial): HTMLCanvasElement {
       break;
     case 'accent_t':
       drawAccentBanner(ctx, rng, '#b85f24', '#6d3510', '#f0a64b', 'T');
+      break;
+    case 'terracotta':
+      drawTerracotta(ctx, rng);
+      break;
+    case 'plaster':
+      drawPlaster(ctx, rng);
+      break;
+    case 'stone_arch':
+      drawStoneArch(ctx, rng);
+      break;
+    case 'site_floor':
+      drawSiteFloor(ctx, rng);
       break;
   }
 

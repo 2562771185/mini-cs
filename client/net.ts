@@ -2,6 +2,11 @@ import {
   clampPitch,
   normalizeYaw,
   stepPlayerPhysics,
+  type BombSnapshot,
+  type BuyableItem,
+  type ClientMessage,
+  type GameEvent,
+  type GameMode,
   type GrenadeSnapshot,
   type InputPacket,
   type Loadout,
@@ -10,16 +15,17 @@ import {
   type MatchState,
   type PlayerPhysicsState,
   type PlayerSnapshot,
+  type RadioCode,
   type RoomDetail,
   type RoomSummary,
   type ServerInfoResponse,
   type ServerMessage,
-  type ClientMessage,
-  type GameEvent,
-  type GameMode,
+  type SmokeSnapshot,
+  type StatsResponse,
   type Team,
   type Vec3,
   type WeaponId,
+  type WeaponPreset,
 } from '../shared/index';
 
 export const DEFAULT_INTERP_DELAY_MS = 90;
@@ -60,10 +66,14 @@ export interface InterpolatedPlayerState {
   onGround: boolean;
   crouched: boolean;
   hp: number;
+  armor: number;
+  hasHelmet: boolean;
   alive: boolean;
   weaponId: WeaponId;
   scoped: boolean;
   reloading: boolean;
+  hasPrimary?: boolean;
+  hasC4: boolean;
   kills: number;
   deaths: number;
 }
@@ -72,7 +82,7 @@ export interface InterpolatedGrenadeState {
   id: string;
   ownerId: string;
   team: Team;
-  kind: 'he' | 'flash';
+  kind: 'he' | 'flash' | 'smoke';
   x: number;
   y: number;
   z: number;
@@ -424,10 +434,14 @@ export class SnapshotInterpolator {
           onGround: alpha < 0.5 ? pPrev.onGround : pNext.onGround,
           crouched: alpha < 0.5 ? pPrev.crouched : pNext.crouched,
           hp: pNext.hp,
+          armor: pNext.armor,
+          hasHelmet: pNext.hasHelmet,
           alive: pNext.alive,
           weaponId: pNext.weaponId,
           scoped: pNext.scoped,
           reloading: pNext.reloading,
+          hasPrimary: pNext.hasPrimary,
+          hasC4: pNext.hasC4,
           kills: pNext.kills,
           deaths: pNext.deaths,
         });
@@ -522,10 +536,14 @@ export class SnapshotInterpolator {
       onGround: p.onGround,
       crouched: p.crouched,
       hp: p.hp,
+      armor: p.armor,
+      hasHelmet: p.hasHelmet,
       alive: p.alive,
       weaponId: p.weaponId,
       scoped: p.scoped,
       reloading: p.reloading,
+      hasPrimary: p.hasPrimary,
+      hasC4: p.hasC4,
       kills: p.kills,
       deaths: p.deaths,
     };
@@ -582,6 +600,7 @@ export interface CreateRoomParams {
   name: string;
   mapId: MapId;
   mode: GameMode;
+  weaponPreset?: WeaponPreset;
   maxPlayers: number;
   scoreLimit: number;
   timeLimitSec: number;
@@ -589,8 +608,10 @@ export interface CreateRoomParams {
 }
 
 export interface UpdateRoomSettingsParams {
+  name?: string;
   mapId?: MapId;
   mode?: GameMode;
+  weaponPreset?: WeaponPreset;
   scoreLimit?: number;
   timeLimitSec?: number;
 }
@@ -632,6 +653,8 @@ export class NetClient {
   private rttMs = 0;
   private hasClockSync = false;
   private serverClockOffsetMs = 0;
+  private latestSmokes: SmokeSnapshot[] = [];
+  private latestBomb: BombSnapshot | null = null;
 
   constructor(callbacks: NetClientCallbacks = {}, interpDelayMs = DEFAULT_INTERP_DELAY_MS) {
     this.callbacks = callbacks;
@@ -675,6 +698,14 @@ export class NetClient {
     return this.interpolator.sampleGrenades(this.getEstimatedServerTimeMs(localNowMs));
   }
 
+  getLatestSmokes(): SmokeSnapshot[] {
+    return this.latestSmokes;
+  }
+
+  getLatestBomb(): BombSnapshot | null {
+    return this.latestBomb;
+  }
+
   /** Fetch LAN server URLs and room/player counts from `/api/info`. */
   async fetchServerInfo(baseUrl = ''): Promise<ServerInfoResponse> {
     const res = await fetch(`${baseUrl}/api/info`, {
@@ -685,6 +716,22 @@ export class NetClient {
       throw new Error(`Failed to fetch /api/info: HTTP ${res.status}`);
     }
     return (await res.json()) as ServerInfoResponse;
+  }
+
+  /** Fetch persisted LAN player leaderboard from `/api/stats`. */
+  async fetchStats(limit?: number, baseUrl = ''): Promise<StatsResponse> {
+    const query =
+      typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+        ? `?limit=${Math.floor(limit)}`
+        : '';
+    const res = await fetch(`${baseUrl}/api/stats${query}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch /api/stats: HTTP ${res.status}`);
+    }
+    return (await res.json()) as StatsResponse;
   }
 
   connect(url?: string): void {
@@ -754,6 +801,8 @@ export class NetClient {
     this.connected = false;
     this.predictor.clear();
     this.interpolator.clear();
+    this.latestSmokes = [];
+    this.latestBomb = null;
   }
 
   dispose(): void {
@@ -787,6 +836,8 @@ export class NetClient {
   leaveRoom(): boolean {
     this.predictor.clear();
     this.interpolator.clear();
+    this.latestSmokes = [];
+    this.latestBomb = null;
     return this.send({ type: 'leave_room' });
   }
 
@@ -798,8 +849,24 @@ export class NetClient {
     return this.send({ type: 'select_loadout', loadout });
   }
 
+  buyItem(item: BuyableItem): boolean {
+    return this.send({ type: 'buy_item', item });
+  }
+
   updateRoomSettings(settings: UpdateRoomSettingsParams): boolean {
     return this.send({ type: 'update_room_settings', ...settings });
+  }
+
+  kickPlayer(targetId: string): boolean {
+    return this.send({ type: 'kick_player', targetId });
+  }
+
+  sendRadio(code: RadioCode): boolean {
+    return this.send({ type: 'radio', code });
+  }
+
+  spectateTarget(targetId: string | 'next' | 'prev' | null): boolean {
+    return this.send({ type: 'spectate_target', targetId });
   }
 
   startMatch(): boolean {
@@ -848,6 +915,8 @@ export class NetClient {
         this.clientId = msg.selfId;
         this.predictor.clear();
         this.interpolator.clear();
+        this.latestSmokes = [];
+        this.latestBomb = null;
         this.callbacks.onRoomJoined?.(msg.room, msg.selfId);
         break;
 
@@ -858,6 +927,8 @@ export class NetClient {
       case 'room_left':
         this.predictor.clear();
         this.interpolator.clear();
+        this.latestSmokes = [];
+        this.latestBomb = null;
         this.callbacks.onRoomLeft?.();
         break;
 
@@ -868,6 +939,8 @@ export class NetClient {
       case 'snapshot':
         this.syncServerClock(msg.serverTime, localNow, 0.15);
         this.interpolator.pushSnapshot(msg.serverTime, msg.players, msg.grenades);
+        this.latestSmokes = msg.smokes ?? [];
+        this.latestBomb = msg.bomb ?? null;
         this.callbacks.onSnapshot?.(msg);
         break;
 

@@ -6,9 +6,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { RawData } from 'ws';
-import type { ClientMessage, ServerInfoResponse, ServerMessage } from '../shared/protocol';
+import type {
+  ClientMessage,
+  ServerInfoResponse,
+  ServerMessage,
+  StatsResponse,
+} from '../shared/protocol';
 import { RoomManager } from './roomManager';
 import type { RoomManagerOptions } from './roomManager';
+import { StatsStore } from './statsStore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,10 +37,13 @@ const MIME_TYPES: Record<string, string> = {
 
 const WS_PING_INTERVAL_MS = 5000;
 const WS_MAX_PAYLOAD_BYTES = 64 * 1024;
+const DEFAULT_STATS_LIMIT = 50;
+const MAX_STATS_LIMIT = 200;
 
 export interface CreateGameServerOptions {
   host?: string;
   distDir?: string;
+  statsPath?: string;
   roomManagerOptions?: RoomManagerOptions;
   silent?: boolean;
 }
@@ -43,6 +52,7 @@ export interface GameServerInstance {
   httpServer: http.Server;
   wss: WebSocketServer;
   roomManager: RoomManager;
+  statsStore: StatsStore;
   port: number;
   addresses: string[];
   urls: string[];
@@ -121,6 +131,9 @@ function parseClientMessage(raw: string): ClientMessage | null {
       ) {
         return null;
       }
+      if (parsed.weaponPreset !== undefined && typeof parsed.weaponPreset !== 'string') {
+        return null;
+      }
       return parsed as unknown as ClientMessage;
 
     case 'join_room':
@@ -149,11 +162,29 @@ function parseClientMessage(raw: string): ClientMessage | null {
       }
       return parsed as unknown as ClientMessage;
 
+    case 'buy_item':
+      if (typeof parsed.item !== 'string') return null;
+      return parsed as unknown as ClientMessage;
+
     case 'update_room_settings':
+      if (parsed.name !== undefined && typeof parsed.name !== 'string') return null;
       if (parsed.mapId !== undefined && typeof parsed.mapId !== 'string') return null;
       if (parsed.mode !== undefined && typeof parsed.mode !== 'string') return null;
+      if (parsed.weaponPreset !== undefined && typeof parsed.weaponPreset !== 'string') return null;
       if (parsed.scoreLimit !== undefined && !isFiniteNumber(parsed.scoreLimit)) return null;
       if (parsed.timeLimitSec !== undefined && !isFiniteNumber(parsed.timeLimitSec)) return null;
+      return parsed as unknown as ClientMessage;
+
+    case 'kick_player':
+      if (typeof parsed.targetId !== 'string') return null;
+      return { type: 'kick_player', targetId: parsed.targetId };
+
+    case 'radio':
+      if (typeof parsed.code !== 'string') return null;
+      return parsed as unknown as ClientMessage;
+
+    case 'spectate_target':
+      if (parsed.targetId !== null && typeof parsed.targetId !== 'string') return null;
       return parsed as unknown as ClientMessage;
 
     case 'start_match':
@@ -182,7 +213,28 @@ function parseClientMessage(raw: string): ClientMessage | null {
       ) {
         return null;
       }
-      return parsed as unknown as ClientMessage;
+      if (p.use !== undefined && typeof p.use !== 'boolean') return null;
+      if (p.inspect !== undefined && typeof p.inspect !== 'boolean') return null;
+      return {
+        type: 'input',
+        packet: {
+          seq: p.seq,
+          dt: p.dt,
+          forward: p.forward,
+          right: p.right,
+          yaw: p.yaw,
+          pitch: p.pitch,
+          jump: p.jump,
+          crouch: p.crouch,
+          walk: p.walk,
+          fire: p.fire,
+          scope: p.scope,
+          reload: p.reload,
+          switchSlot: p.switchSlot as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7,
+          use: p.use ?? false,
+          inspect: p.inspect ?? false,
+        },
+      };
     }
 
     case 'chat':
@@ -235,7 +287,11 @@ export async function createGameServer(
   const host = options?.host ?? '0.0.0.0';
   const distDir = path.resolve(options?.distDir ?? DEFAULT_DIST_DIR);
 
-  const roomManager = new RoomManager(options?.roomManagerOptions);
+  const statsStore = new StatsStore(options?.statsPath);
+  const roomManager = new RoomManager({
+    ...options?.roomManagerOptions,
+    statsStore,
+  });
   let activePort = listenPort;
 
   const getServerInfo = (): ServerInfoResponse => {
@@ -257,9 +313,11 @@ export async function createGameServer(
   const httpServer = http.createServer((req, res) => {
     const method = req.method ?? 'GET';
     const rawUrl = req.url ?? '/';
+    let parsedUrl: URL;
     let pathname: string;
     try {
-      pathname = decodeURIComponent(new URL(rawUrl, 'http://localhost').pathname);
+      parsedUrl = new URL(rawUrl, 'http://localhost');
+      pathname = decodeURIComponent(parsedUrl.pathname);
     } catch {
       res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Bad Request');
@@ -273,6 +331,34 @@ export async function createGameServer(
         return;
       }
       const payload = JSON.stringify(getServerInfo());
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(method === 'HEAD' ? undefined : payload);
+      return;
+    }
+
+    if (pathname === '/api/stats') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+      }
+      const limitRaw = parsedUrl.searchParams.get('limit');
+      let limit = DEFAULT_STATS_LIMIT;
+      if (limitRaw !== null) {
+        const parsedLimit = Number(limitRaw);
+        if (Number.isFinite(parsedLimit) && parsedLimit >= 1) {
+          limit = Math.min(MAX_STATS_LIMIT, Math.floor(parsedLimit));
+        }
+      }
+      const statsBody: StatsResponse = {
+        updatedAt: statsStore.getUpdatedAt() || Date.now(),
+        players: statsStore.getLeaderboard(limit),
+      };
+      const payload = JSON.stringify(statsBody);
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -303,7 +389,6 @@ export async function createGameServer(
       return;
     }
 
-    // Resolve requested static file safely inside distDir
     const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
     const candidatePath = path.resolve(distDir, relPath);
     const insideDist =
@@ -321,7 +406,6 @@ export async function createGameServer(
       }
     }
 
-    // SPA fallback to dist/index.html
     sendFile(req, res, indexHtmlPath);
   });
 
@@ -356,7 +440,6 @@ export async function createGameServer(
       rooms: roomManager.getRoomSummaries(),
     });
 
-    // Server-side WS control ping to maintain accurate RTT per client without clock skew
     let lastPingSentAt = 0;
     const pingTimer = setInterval(() => {
       if (ws.readyState === WebSocket.OPEN) {
@@ -457,6 +540,7 @@ export async function createGameServer(
       }
     }
     console.log(`  API:     http://127.0.0.1:${activePort}/api/info`);
+    console.log(`  Stats:   http://127.0.0.1:${activePort}/api/stats`);
     console.log(`  WS:      ws://127.0.0.1:${activePort}/ws`);
     console.log('===============================================');
     console.log('');
@@ -468,6 +552,8 @@ export async function createGameServer(
     closed = true;
 
     roomManager.shutdown();
+    await statsStore.close();
+
     for (const timer of pingTimers) {
       clearInterval(timer);
     }
@@ -495,6 +581,7 @@ export async function createGameServer(
     httpServer,
     wss,
     roomManager,
+    statsStore,
     port: activePort,
     addresses: info.addresses,
     urls: info.urls,

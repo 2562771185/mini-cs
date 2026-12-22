@@ -1,20 +1,35 @@
 import type { Vec3 } from '../../shared/maps';
 import type {
   Loadout,
+  RadioCode,
   RoomDetail,
   RoomSummary,
+  RoundEndReason,
   ServerInfoResponse,
+  StatsResponse,
   Team,
 } from '../../shared/protocol';
 import { WEAPONS } from '../../shared/weapons';
-import type { WeaponSlot } from '../../shared/weapons';
+import type { BuyableItem, WeaponSlot } from '../../shared/weapons';
 import { HudView } from './hud';
-import type { ChatDisplayMessage, HudUpdateState, KillFeedEntry } from './hud';
+import type {
+  ChatDisplayMessage,
+  HudUpdateState,
+  KillFeedEntry,
+  RadioEventEntry,
+} from './hud';
 import { LobbyView, loadStoredLoadout, saveStoredLoadout } from './lobby';
 import type { CreateRoomParams, JoinRoomParams } from './lobby';
 import { ScoreboardMenuView } from './scoreboard';
-import type { MatchEndInfo, TouchModePreference, UISettings } from './scoreboard';
+import type {
+  MatchEndInfo,
+  TouchModePreference,
+  UISettings,
+  UpdateRoomSettingsParams,
+} from './scoreboard';
 import { TouchControlsOverlay } from './touchControls';
+import { TouchLayoutEditorModal, TouchLayoutStore } from './touchEditor';
+import type { TouchLayoutConfig } from './touchEditor';
 
 export type {
   ChatDisplayMessage,
@@ -23,8 +38,11 @@ export type {
   JoinRoomParams,
   KillFeedEntry,
   MatchEndInfo,
+  RadioEventEntry,
+  TouchLayoutConfig,
   TouchModePreference,
   UISettings,
+  UpdateRoomSettingsParams,
 };
 
 export type ToastKind = 'info' | 'success' | 'warning' | 'error';
@@ -52,6 +70,16 @@ export interface UICallbacks {
   onTouchReload?: () => void;
   onTouchScopeToggle?: () => void;
   onTouchModeChange?: (enabled: boolean) => void;
+  // v2 callbacks
+  onBuyItem?: (item: BuyableItem) => void;
+  onKickPlayer?: (targetId: string) => void;
+  onUpdateRoomSettings?: (settings: UpdateRoomSettingsParams) => void;
+  onSendRadio?: (code: RadioCode) => void;
+  onSpectateTarget?: (target: string | 'next' | 'prev' | null) => void;
+  onTouchUseChange?: (using: boolean) => void;
+  onTouchInspect?: () => void;
+  onGyroChange?: (enabled: boolean, sensitivity: number) => void;
+  onRefreshStats?: () => void;
 }
 
 function isTouchQueryForced(): boolean {
@@ -80,7 +108,9 @@ export class UIManager {
   private readonly lobby: LobbyView;
   private readonly hud: HudView;
   private readonly scoreboard: ScoreboardMenuView;
+  private readonly touchLayoutStore: TouchLayoutStore;
   private readonly touchControls: TouchControlsOverlay;
+  private readonly touchEditor: TouchLayoutEditorModal;
 
   private callbacks: UICallbacks;
   private loadout: Loadout;
@@ -100,6 +130,7 @@ export class UIManager {
   constructor(container: HTMLElement, callbacks: UICallbacks = {}) {
     this.callbacks = { ...callbacks };
     this.loadout = loadStoredLoadout();
+    this.touchLayoutStore = new TouchLayoutStore();
 
     container.innerHTML = '';
 
@@ -122,21 +153,33 @@ export class UIManager {
       onRequestPointerLock: () => this.callbacks.onRequestPointerLock?.(),
       onChatStateChange: () => this.syncTouchOverlayBlocked(),
       onSelectSlot: (slot) => this.callbacks.onSelectSlot?.(slot),
+      onBuyItem: (item) => this.callbacks.onBuyItem?.(item),
+      onBuyMenuStateChange: () => this.syncTouchOverlayBlocked(),
+      onSendRadio: (code) => this.callbacks.onSendRadio?.(code),
+      onSpectateTarget: (target) => this.callbacks.onSpectateTarget?.(target),
     });
     this.hud.setLoadout(this.loadout);
 
-    this.touchControls = new TouchControlsOverlay(this.root, {
-      onMove: (forward, right, walk) => this.callbacks.onTouchMove?.(forward, right, walk),
-      onLookDelta: (dx, dy) => this.callbacks.onTouchLook?.(dx, dy),
-      onFireChange: (firing) => this.callbacks.onTouchFireChange?.(firing),
-      onJumpChange: (jumping) => this.callbacks.onTouchJumpChange?.(jumping),
-      onCrouchToggle: () => this.callbacks.onTouchCrouchToggle?.(),
-      onReload: () => this.callbacks.onTouchReload?.(),
-      onScopeToggle: () => this.callbacks.onTouchScopeToggle?.(),
-      onOpenMenu: () => this.openPauseMenu(),
-      onToggleScoreboard: (visible) => this.setScoreboardVisible(visible),
-      onOpenChat: () => this.openChatInput(),
-    });
+    this.touchControls = new TouchControlsOverlay(
+      this.root,
+      {
+        onMove: (forward, right, walk) => this.callbacks.onTouchMove?.(forward, right, walk),
+        onLookDelta: (dx, dy) => this.callbacks.onTouchLook?.(dx, dy),
+        onFireChange: (firing) => this.callbacks.onTouchFireChange?.(firing),
+        onJumpChange: (jumping) => this.callbacks.onTouchJumpChange?.(jumping),
+        onCrouchToggle: () => this.callbacks.onTouchCrouchToggle?.(),
+        onReload: () => this.callbacks.onTouchReload?.(),
+        onScopeToggle: () => this.callbacks.onTouchScopeToggle?.(),
+        onUseChange: (using) => this.callbacks.onTouchUseChange?.(using),
+        onInspect: () => this.callbacks.onTouchInspect?.(),
+        onToggleRadio: () => this.toggleRadioMenu(),
+        onOpenBuyMenu: () => this.openBuyMenu(),
+        onOpenMenu: () => this.openPauseMenu(),
+        onToggleScoreboard: (visible) => this.setScoreboardVisible(visible),
+        onOpenChat: () => this.openChatInput(),
+      },
+      this.touchLayoutStore,
+    );
 
     this.scoreboard = new ScoreboardMenuView(
       this.root,
@@ -157,6 +200,9 @@ export class UIManager {
         onLeaveRoom: () => {
           this.hud.setPauseMenuOpen(false);
           this.hud.setMatchEnded(false);
+          this.hud.closeBuyMenu();
+          this.hud.closeRadioMenu();
+          this.touchEditor.close();
           this.touchControls.resetInputs();
           this.callbacks.onLeaveRoom?.();
         },
@@ -167,6 +213,10 @@ export class UIManager {
           this.touchModePref = pref;
           this.syncEffectiveTouchMode(true);
         },
+        onGyroChange: (enabled, sens) => this.callbacks.onGyroChange?.(enabled, sens),
+        onOpenTouchEditor: () => this.openTouchLayoutEditor(),
+        onKickPlayer: (targetId) => this.callbacks.onKickPlayer?.(targetId),
+        onUpdateRoomSettings: (settings) => this.callbacks.onUpdateRoomSettings?.(settings),
         onCloseScoreboard: () => {
           this.touchControls.setScoreboardActive(false);
           this.syncTouchOverlayBlocked();
@@ -186,8 +236,24 @@ export class UIManager {
         onRefreshRooms: () => this.callbacks.onRefreshRooms?.(),
         onCreateRoom: (params) => this.callbacks.onCreateRoom?.(params),
         onJoinRoom: (params) => this.callbacks.onJoinRoom?.(params),
+        onRefreshStats: () => this.callbacks.onRefreshStats?.(),
       },
       this.loadout,
+    );
+
+    this.touchEditor = new TouchLayoutEditorModal(
+      this.root,
+      {
+        onSave: (config) => {
+          this.touchControls.applyLayout(config);
+          this.syncTouchOverlayBlocked();
+          this.showToast('自定义触控按键布局已保存', 'success', 1800);
+        },
+        onCancel: () => {
+          this.syncTouchOverlayBlocked();
+        },
+      },
+      this.touchLayoutStore,
     );
 
     this.root.appendChild(this.toastStackEl);
@@ -232,6 +298,7 @@ export class UIManager {
   }
 
   public showLobby(): void {
+    this.touchEditor.close();
     this.touchControls.resetInputs();
     this.touchControls.setInGame(false);
     this.scoreboard.hideAll();
@@ -244,6 +311,7 @@ export class UIManager {
 
   public showGame(): void {
     this.lobby.hide();
+    this.touchEditor.close();
     this.scoreboard.hideAll();
     this.hud.setPauseMenuOpen(false);
     this.hud.setMatchEnded(false);
@@ -264,6 +332,10 @@ export class UIManager {
   public updateServerInfo(info: ServerInfoResponse): void {
     this.lobby.updateServerInfo(info);
     this.scoreboard.setLanUrlHint(this.lobby.getPrimaryLanUrl());
+  }
+
+  public updateStats(stats: StatsResponse): void {
+    this.lobby.updateStats(stats);
   }
 
   public updateRooms(rooms: RoomSummary[]): void {
@@ -294,12 +366,16 @@ export class UIManager {
     this.scoreboard.updateLiveState(state.match, state.players, state.pingMs);
 
     const lp = state.localPlayer;
-    if (lp) {
+    if (lp && lp.team !== 'spec') {
       this.touchControls.setAlive(lp.alive);
       const wep = WEAPONS[lp.weaponId];
       this.touchControls.setWeaponScopeState(Boolean(wep?.canScope), lp.alive && lp.scoped);
+      this.touchControls.setBombActionContext(this.hud.getBombTouchAction());
+      this.touchControls.setBuyAvailable(this.hud.isBuyAvailable());
     } else {
       this.touchControls.setAlive(false);
+      this.touchControls.setBombActionContext(null);
+      this.touchControls.setBuyAvailable(false);
     }
   }
 
@@ -308,6 +384,18 @@ export class UIManager {
     if (kill.headshot) {
       this.scoreboard.recordHeadshot(kill.killerId);
     }
+  }
+
+  public showMultiKill(streak: number): void {
+    this.hud.showMultiKill(streak);
+  }
+
+  public showRoundBanner(
+    winner: 'ct' | 't' | 'draw',
+    reason: RoundEndReason,
+    roundNumber: number,
+  ): void {
+    this.hud.showRoundBanner(winner, reason, roundNumber);
   }
 
   public showHitmarker(headshot: boolean): void {
@@ -326,9 +414,20 @@ export class UIManager {
     this.hud.addRadarPing(pos, playerId);
   }
 
+  public addRadarBeacon(pos: Vec3, team?: Team, label?: string): void {
+    this.hud.addRadarBeacon(pos, team, label);
+  }
+
+  public pushRadioMessage(event: RadioEventEntry): void {
+    this.hud.pushRadioMessage(event);
+  }
+
   public showMatchEnd(info: MatchEndInfo): void {
+    this.touchEditor.close();
     this.touchControls.resetInputs();
     this.hud.closeChatInput();
+    this.hud.closeBuyMenu();
+    this.hud.closeRadioMenu();
     this.hud.setPauseMenuOpen(false);
     this.hud.setMatchEnded(true);
     this.scoreboard.showMatchEnd(info);
@@ -343,6 +442,8 @@ export class UIManager {
 
   public resetMatchUI(): void {
     this.hideMatchEnd();
+    this.hud.closeBuyMenu();
+    this.hud.closeRadioMenu();
     this.hud.resetMatchEffects();
     this.scoreboard.resetMatchStats();
     this.touchControls.resetInputs();
@@ -357,7 +458,9 @@ export class UIManager {
     if (
       this.lobby.isVisible() ||
       this.scoreboard.isPauseMenuOpen() ||
-      this.scoreboard.isMatchEndOpen()
+      this.scoreboard.isMatchEndOpen() ||
+      this.hud.isBuyMenuOpen() ||
+      this.touchEditor.isOpen()
     ) {
       return;
     }
@@ -373,6 +476,90 @@ export class UIManager {
 
   public isChatInputOpen(): boolean {
     return this.hud.isChatInputOpen();
+  }
+
+  public openBuyMenu(): void {
+    if (
+      this.lobby.isVisible() ||
+      this.scoreboard.isMatchEndOpen() ||
+      this.touchEditor.isOpen()
+    ) {
+      return;
+    }
+    this.touchControls.resetInputs();
+    this.scoreboard.closePauseMenu();
+    this.hud.setPauseMenuOpen(false);
+    this.scoreboard.setScoreboardVisible(false);
+    this.touchControls.setScoreboardActive(false);
+    this.hud.openBuyMenu();
+    this.syncTouchOverlayBlocked();
+  }
+
+  public closeBuyMenu(): void {
+    this.hud.closeBuyMenu();
+    this.syncTouchOverlayBlocked();
+  }
+
+  public isBuyMenuOpen(): boolean {
+    return this.hud.isBuyMenuOpen();
+  }
+
+  public toggleRadioMenu(): void {
+    if (
+      this.lobby.isVisible() ||
+      this.scoreboard.isPauseMenuOpen() ||
+      this.scoreboard.isMatchEndOpen() ||
+      this.hud.isBuyMenuOpen() ||
+      this.hud.isChatInputOpen() ||
+      this.touchEditor.isOpen()
+    ) {
+      return;
+    }
+    this.hud.toggleRadioMenu();
+  }
+
+  public closeRadioMenu(): void {
+    this.hud.closeRadioMenu();
+  }
+
+  public isRadioMenuOpen(): boolean {
+    return this.hud.isRadioMenuOpen();
+  }
+
+  public selectRadioByIndex(index: number): void {
+    this.hud.selectRadioByIndex(index);
+  }
+
+  public openTouchLayoutEditor(): void {
+    if (this.lobby.isVisible()) return;
+    this.touchControls.resetInputs();
+    this.scoreboard.closePauseMenu();
+    this.hud.setPauseMenuOpen(false);
+    this.hud.closeBuyMenu();
+    this.hud.closeRadioMenu();
+    this.hud.closeChatInput();
+    this.touchEditor.open();
+    this.syncTouchOverlayBlocked();
+  }
+
+  public closeTouchLayoutEditor(): void {
+    this.touchEditor.close();
+    this.syncTouchOverlayBlocked();
+  }
+
+  public isTouchLayoutEditorOpen(): boolean {
+    return this.touchEditor.isOpen();
+  }
+
+  public isAnyOverlayOpen(): boolean {
+    return (
+      this.lobby.isVisible() ||
+      this.scoreboard.isPauseMenuOpen() ||
+      this.scoreboard.isMatchEndOpen() ||
+      this.hud.isChatInputOpen() ||
+      this.hud.isBuyMenuOpen() ||
+      this.touchEditor.isOpen()
+    );
   }
 
   public setPointerLocked(locked: boolean): void {
@@ -394,7 +581,10 @@ export class UIManager {
   public openPauseMenu(): void {
     if (this.lobby.isVisible() || this.scoreboard.isMatchEndOpen()) return;
     this.touchControls.resetInputs();
+    this.touchEditor.close();
     this.hud.closeChatInput();
+    this.hud.closeBuyMenu();
+    this.hud.closeRadioMenu();
     this.scoreboard.setScoreboardVisible(false);
     this.touchControls.setScoreboardActive(false);
     this.scoreboard.openPauseMenu();
@@ -405,7 +595,10 @@ export class UIManager {
   public openLoadoutMenu(): void {
     if (this.lobby.isVisible() || this.scoreboard.isMatchEndOpen()) return;
     this.touchControls.resetInputs();
+    this.touchEditor.close();
     this.hud.closeChatInput();
+    this.hud.closeBuyMenu();
+    this.hud.closeRadioMenu();
     this.scoreboard.setScoreboardVisible(false);
     this.touchControls.setScoreboardActive(false);
     this.scoreboard.openLoadoutMenu();
@@ -467,6 +660,7 @@ export class UIManager {
       window.clearTimeout(timer);
     }
     this.toastTimers.clear();
+    this.touchEditor.dispose();
     this.touchControls.dispose();
     this.lobby.dispose();
     this.hud.dispose();
@@ -502,7 +696,9 @@ export class UIManager {
       this.lobby.isVisible() ||
       this.scoreboard.isPauseMenuOpen() ||
       this.scoreboard.isMatchEndOpen() ||
-      this.hud.isChatInputOpen();
+      this.hud.isChatInputOpen() ||
+      this.hud.isBuyMenuOpen() ||
+      this.touchEditor.isOpen();
     this.touchControls.setOverlayBlocked(blocked);
   }
 

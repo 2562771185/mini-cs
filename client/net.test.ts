@@ -8,6 +8,7 @@ import {
   type PlayerSnapshot,
 } from '../shared/index';
 import { ControlsManager, SCOPE_SENSITIVITY_MULT, TOUCH_RAD_PER_PIXEL } from './controls';
+import { GyroAimController } from './gyro';
 import {
   LocalPredictor,
   MAX_EXTRAPOLATION_MS,
@@ -62,6 +63,9 @@ function makeSnapshot(overrides: Partial<PlayerSnapshot> = {}): PlayerSnapshot {
     onGround: true,
     crouched: false,
     hp: 100,
+    armor: 100,
+    hasHelmet: true,
+    money: 800,
     alive: true,
     respawnTimerSec: 0,
     activeSlot: 1,
@@ -71,11 +75,17 @@ function makeSnapshot(overrides: Partial<PlayerSnapshot> = {}): PlayerSnapshot {
     reloading: false,
     reloadRemainingSec: 0,
     scoped: false,
+    hasPrimary: true,
     hasHe: true,
     hasFlash: true,
+    hasSmoke: true,
+    hasC4: false,
     flashBlindSec: 0,
     kills: 0,
     deaths: 0,
+    gunGameLevel: 0,
+    killStreak: 0,
+    spectatingTargetId: null,
     lastProcessedInputSeq: 0,
     ...overrides,
   };
@@ -96,6 +106,7 @@ function makeInput(seq: number, overrides: Partial<InputPacket> = {}): InputPack
     scope: false,
     reload: false,
     switchSlot: 0,
+    use: false,
     ...overrides,
   };
 }
@@ -629,5 +640,169 @@ describe('ControlsManager mobile touch mode', () => {
 
       controls.dispose();
     });
+  });
+
+  it('supports v2 use, inspect pulse, slots 6/7, applyRecoilKick, radio shortcuts, and spectate stepping', () => {
+    const windowListeners: Record<string, Array<(e: unknown) => void>> = {};
+    const noopTarget = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      contains: () => true,
+    } as unknown as HTMLElement;
+
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+
+    (globalThis as { document?: unknown }).document = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      pointerLockElement: noopTarget,
+      activeElement: null,
+    };
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        (windowListeners[ev] ??= []).push(fn);
+      },
+      removeEventListener: () => {},
+    };
+
+    try {
+      let radioToggled = 0;
+      const radioShortcuts: number[] = [];
+      const spectateSteps: Array<'next' | 'prev'> = [];
+      let inspectCount = 0;
+
+      const controls = new ControlsManager(noopTarget, {
+        onRadioToggle: () => {
+          radioToggled++;
+        },
+        onRadioShortcut: (idx) => {
+          radioShortcuts.push(idx);
+        },
+        onSpectateStep: (dir) => {
+          spectateSteps.push(dir);
+        },
+        onInspectTriggered: () => {
+          inspectCount++;
+        },
+      });
+      controls.setGameplayActive(true);
+      controls.setTouchMode(true);
+
+      // Touch use + inspect pulse + slots 6 and 7
+      controls.setTouchUse(true);
+      controls.triggerTouchInspect();
+      controls.triggerTouchSlot(6);
+      expect(inspectCount).toBe(1);
+
+      const p1 = controls.sampleInput(1 / 60);
+      expect(p1.use).toBe(true);
+      expect(p1.inspect).toBe(true);
+      expect(p1.switchSlot).toBe(6);
+
+      // Next tick clears single-frame inspect pulse and switches to slot 7 (C4)
+      controls.triggerTouchSlot(7);
+      const p2 = controls.sampleInput(1 / 60);
+      expect(p2.inspect).toBe(false);
+      expect(p2.switchSlot).toBe(7);
+
+      // Deterministic spray recoil kick
+      controls.setLookAngles(0, 0);
+      controls.applyRecoilKick(0.02, -0.01);
+      expect(controls.getPitch()).toBeCloseTo(0.02, 6);
+      expect(controls.getYaw()).toBeCloseTo(-0.01, 6);
+
+      // Radio toggle (Z) and Digit1..Digit7 interception when radio menu is open
+      const dispatchKeyDown = (code: string) => {
+        for (const fn of windowListeners.keydown ?? []) {
+          fn({ code, repeat: false, preventDefault: () => {} });
+        }
+      };
+      dispatchKeyDown('KeyZ');
+      expect(radioToggled).toBe(1);
+
+      controls.setRadioMenuOpen(true);
+      dispatchKeyDown('Digit3');
+      expect(radioShortcuts).toEqual([2]);
+      const pAfterRadio = controls.sampleInput(1 / 60);
+      expect(pAfterRadio.switchSlot).toBe(0); // Must NOT switch weapon while radio menu is open
+
+      controls.setRadioMenuOpen(false);
+      controls.setSpectating(true);
+      dispatchKeyDown('Space');
+      expect(spectateSteps).toEqual(['next']);
+
+      controls.setTouchUse(false);
+      controls.resetTouchInputs();
+      const pEnd = controls.sampleInput(1 / 60);
+      expect(pEnd.use).toBe(false);
+
+      controls.dispose();
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDocument;
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+});
+
+describe('GyroAimController orientation mapping and filtering', () => {
+  it('maps landscape 90 and -90/270 rotations consistently without seam jumps', () => {
+    const gyro = new GyroAimController(() => {}, { sensitivity: 1.0, deadzoneDeg: 0.1 });
+
+    // Landscape-primary (angle = 90): anchor at alpha=0, beta=0, gamma=-70
+    expect(gyro.processOrientation(0, 0, -70, 90)).toBeNull();
+    // Tilt phone camera UP by 10 deg (gamma -70 -> -80): dy must be < 0 (pitch up)
+    const up90 = gyro.processOrientation(0, 0, -80, 90);
+    expect(up90).not.toBeNull();
+    expect(Math.abs(up90!.dx)).toBeLessThan(1e-3);
+    expect(up90!.dy).toBeLessThan(-10);
+
+    // Turn phone RIGHT across 0/360 seam (alpha 3 -> 355 = -8 deg): dx must be > 0 (turn right), no 352 deg jump
+    gyro.resetAnchor();
+    expect(gyro.processOrientation(3, 0, -80, 90)).toBeNull();
+    const rightWrap = gyro.processOrientation(355, 0, -80, 90);
+    expect(rightWrap).not.toBeNull();
+    expect(rightWrap!.dx).toBeGreaterThan(10);
+    expect(rightWrap!.dx).toBeLessThan(120);
+
+    // Landscape-secondary (angle = -90 / 270): tilt camera UP (gamma +70 -> +80) ALSO yields dy < 0!
+    gyro.resetAnchor();
+    expect(gyro.processOrientation(0, 0, 70, -90)).toBeNull();
+    const up270 = gyro.processOrientation(0, 0, 80, 270);
+    expect(up270).not.toBeNull();
+    expect(up270!.dy).toBeCloseTo(up90!.dy, 3);
+
+    // W3C Euler gimbal flip across gamma = +/-90 deg: (0, 0, -85) -> (180, 180, +85) is a smooth +10 deg up tilt!
+    gyro.resetAnchor();
+    expect(gyro.processOrientation(0, 0, -85, 90)).toBeNull();
+    const acrossPole = gyro.processOrientation(180, 180, 85, 90);
+    expect(acrossPole).not.toBeNull();
+    expect(Math.abs(acrossPole!.dx)).toBeLessThan(1e-3);
+    expect(acrossPole!.dy).toBeCloseTo(up90!.dy, 3);
+  });
+
+  it('filters micro-jitter deadzone, scales with sensitivity, and re-anchors on orientation change', () => {
+    const gyro = new GyroAimController(() => {}, { sensitivity: 1.0, deadzoneDeg: 0.5 });
+
+    gyro.processOrientation(10, 0, -80, 90);
+    // Tiny 0.1 deg jitter is below deadzone -> null
+    expect(gyro.processOrientation(10.1, 0, -80.05, 90)).toBeNull();
+
+    // Screen orientation change (90 -> 270) re-anchors without a phantom jump
+    expect(gyro.processOrientation(10, 0, 80, 270)).toBeNull();
+
+    // Higher sensitivity scales delta linearly
+    gyro.resetAnchor();
+    gyro.setSensitivity(2.0);
+    gyro.processOrientation(20, 0, -80, 90);
+    const d2 = gyro.processOrientation(15, 0, -80, 90);
+    expect(d2).not.toBeNull();
+
+    gyro.resetAnchor();
+    gyro.setSensitivity(1.0);
+    gyro.processOrientation(20, 0, -80, 90);
+    const d1 = gyro.processOrientation(15, 0, -80, 90);
+    expect(d1).not.toBeNull();
+    expect(d2!.dx).toBeCloseTo(d1!.dx * 2, 4);
   });
 });

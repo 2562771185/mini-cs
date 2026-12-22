@@ -1,3 +1,8 @@
+import { TouchLayoutStore } from './touchEditor';
+import type { TouchButtonId, TouchLayoutConfig } from './touchEditor';
+
+export type BombTouchAction = 'plant' | 'defuse' | null;
+
 export interface TouchControlsCallbacks {
   onMove?: (forward: number, right: number, walk: boolean) => void;
   onLookDelta?: (dx: number, dy: number) => void;
@@ -6,6 +11,10 @@ export interface TouchControlsCallbacks {
   onCrouchToggle?: () => void;
   onReload?: () => void;
   onScopeToggle?: () => void;
+  onUseChange?: (using: boolean) => void;
+  onInspect?: () => void;
+  onToggleRadio?: () => void;
+  onOpenBuyMenu?: () => void;
   onOpenMenu?: () => void;
   onToggleScoreboard?: (visible: boolean) => void;
   onOpenChat?: () => void;
@@ -26,6 +35,7 @@ function findTouchById(list: TouchList, id: number): Touch | null {
 
 export class TouchControlsOverlay {
   private readonly callbacks: TouchControlsCallbacks;
+  private readonly layoutStore: TouchLayoutStore;
 
   private readonly layer: HTMLDivElement;
   private readonly combatWrap: HTMLDivElement;
@@ -39,7 +49,11 @@ export class TouchControlsOverlay {
   private readonly reloadBtn: HTMLButtonElement;
   private readonly jumpBtn: HTMLButtonElement;
   private readonly crouchBtn: HTMLButtonElement;
+  private readonly useBtn: HTMLButtonElement;
+  private readonly radioBtn: HTMLButtonElement;
   private readonly topActionsEl: HTMLDivElement;
+  private readonly buyBtn: HTMLButtonElement;
+  private readonly inspectBtn: HTMLButtonElement;
   private readonly scoreboardBtn: HTMLButtonElement;
   private readonly fullscreenBtn: HTMLButtonElement;
   private readonly portraitHintEl: HTMLDivElement;
@@ -50,6 +64,7 @@ export class TouchControlsOverlay {
   private alive = true;
   private scoreboardActive = false;
   private portraitDismissed = false;
+  private bombAction: BombTouchAction = null;
 
   // Active multi-touch identifiers
   private joystickTouchId: number | null = null;
@@ -65,14 +80,17 @@ export class TouchControlsOverlay {
   private rightFireLastY = 0;
   private leftFireTouchId: number | null = null;
   private jumpTouchId: number | null = null;
+  private useTouchId: number | null = null;
 
   // Mouse fallback states for ?touch=1 testing on desktop
   private mouseFireHeld = false;
   private mouseJumpHeld = false;
+  private mouseUseHeld = false;
   private lastTouchEventMs = 0;
 
   private currentlyFiring = false;
   private currentlyJumping = false;
+  private currentlyUsing = false;
   private moveActive = false;
   private crouchActive = false;
 
@@ -94,17 +112,32 @@ export class TouchControlsOverlay {
     this.syncFullscreenLabel();
   };
 
-  constructor(parent: HTMLElement, callbacks: TouchControlsCallbacks) {
+  constructor(
+    parent: HTMLElement,
+    callbacks: TouchControlsCallbacks,
+    layoutStore?: TouchLayoutStore,
+  ) {
     this.callbacks = callbacks;
+    this.layoutStore = layoutStore ?? new TouchLayoutStore();
 
     this.layer = document.createElement('div');
     this.layer.className = 'touch-controls-layer hidden';
     this.layer.dataset.testid = 'touch-controls';
 
-    // Top compact touch quick actions (always reachable in game, including while dead)
+    // Top compact touch quick actions (always reachable in game)
     this.topActionsEl = document.createElement('div');
     this.topActionsEl.className = 'touch-top-actions';
     this.topActionsEl.dataset.testid = 'touch-top-actions';
+
+    this.buyBtn = this.makeQuickBtn('商店', 'touch-buy-btn', () => {
+      this.resetInputs();
+      this.callbacks.onOpenBuyMenu?.();
+    });
+    this.buyBtn.classList.add('touch-quick-buy', 'hidden');
+
+    this.inspectBtn = this.makeQuickBtn('检视', 'touch-inspect-btn', () => {
+      this.callbacks.onInspect?.();
+    });
 
     const menuBtn = this.makeQuickBtn('菜单', 'touch-menu-btn', () => {
       this.resetInputs();
@@ -126,7 +159,14 @@ export class TouchControlsOverlay {
       void this.toggleFullscreen();
     });
 
-    this.topActionsEl.append(menuBtn, this.scoreboardBtn, chatBtn, this.fullscreenBtn);
+    this.topActionsEl.append(
+      this.buyBtn,
+      this.inspectBtn,
+      menuBtn,
+      this.scoreboardBtn,
+      chatBtn,
+      this.fullscreenBtn,
+    );
 
     // Combat touch layer (hidden while dead or modal open)
     this.combatWrap = document.createElement('div');
@@ -156,6 +196,13 @@ export class TouchControlsOverlay {
     this.leftFireBtn.dataset.testid = 'touch-fire-left';
     this.leftFireBtn.setAttribute('aria-label', '左侧开火');
     this.leftFireBtn.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>`;
+
+    // 2b. Tactical Radio Button (beside left secondary fire)
+    this.radioBtn = document.createElement('button');
+    this.radioBtn.type = 'button';
+    this.radioBtn.className = 'touch-btn touch-pill-btn touch-radio-btn';
+    this.radioBtn.dataset.testid = 'touch-radio-btn';
+    this.radioBtn.textContent = '无线电';
 
     // 3. Right Half-Screen Look Zone
     this.lookZone = document.createElement('div');
@@ -195,15 +242,24 @@ export class TouchControlsOverlay {
     this.crouchBtn.dataset.testid = 'touch-crouch-btn';
     this.crouchBtn.textContent = '蹲下';
 
+    // 5b. Contextual C4 Plant / Defuse Hold Button (hidden unless actionable!)
+    this.useBtn = document.createElement('button');
+    this.useBtn.type = 'button';
+    this.useBtn.className = 'touch-btn touch-pill-btn touch-use-btn hidden';
+    this.useBtn.dataset.testid = 'touch-use-btn';
+    this.useBtn.textContent = '装包';
+
     this.combatWrap.append(
       this.lookZone,
       this.joystickZone,
       this.leftFireBtn,
+      this.radioBtn,
       this.rightFireBtn,
       this.scopeBtn,
       this.reloadBtn,
       this.jumpBtn,
       this.crouchBtn,
+      this.useBtn,
     );
 
     this.layer.append(this.combatWrap, this.topActionsEl);
@@ -256,12 +312,32 @@ export class TouchControlsOverlay {
 
     parent.append(this.layer, this.portraitHintEl);
 
+    this.applyLayout();
     this.bindTouchHandlers();
     window.addEventListener('resize', this.onWindowResizeOrOrient);
     window.addEventListener('orientationchange', this.onWindowResizeOrOrient);
     window.addEventListener('blur', this.onWindowBlur);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
     document.addEventListener('fullscreenchange', this.onFullscreenChange);
+  }
+
+  public getLayoutStore(): TouchLayoutStore {
+    return this.layoutStore;
+  }
+
+  public applyLayout(config?: TouchLayoutConfig): void {
+    const map: Partial<Record<TouchButtonId, HTMLElement | null>> = {
+      joystick: this.joystickZone,
+      fireRight: this.rightFireBtn,
+      fireLeft: this.leftFireBtn,
+      scope: this.scopeBtn,
+      reload: this.reloadBtn,
+      jump: this.jumpBtn,
+      crouch: this.crouchBtn,
+      use: this.useBtn,
+      radio: this.radioBtn,
+    };
+    this.layoutStore.applyToElements(map, config);
   }
 
   public setTouchMode(enabled: boolean): void {
@@ -278,6 +354,8 @@ export class TouchControlsOverlay {
       this.portraitDismissed = false;
       this.scoreboardActive = false;
       this.scoreboardBtn.classList.remove('active');
+      this.setBombActionContext(null);
+      this.setBuyAvailable(false);
       this.resetInputs();
     }
     this.syncVisibility();
@@ -295,14 +373,39 @@ export class TouchControlsOverlay {
     if (this.alive && !alive) {
       this.resetInputs();
       this.setCrouchActive(false);
+      this.setBombActionContext(null);
     }
     this.alive = alive;
     this.combatWrap.classList.toggle('hidden', !alive);
+    this.inspectBtn.classList.toggle('hidden', !alive);
   }
 
   public setWeaponScopeState(canScope: boolean, scoped: boolean): void {
     this.scopeBtn.classList.toggle('scope-ready', canScope);
     this.scopeBtn.classList.toggle('active', scoped);
+  }
+
+  public setBombActionContext(action: BombTouchAction): void {
+    if (this.bombAction === action) return;
+    this.bombAction = action;
+    if (!action) {
+      this.useBtn.classList.add('hidden');
+      this.useBtn.classList.remove('use-plant', 'use-defuse', 'pressed');
+      if (this.useTouchId !== null || this.mouseUseHeld) {
+        this.useTouchId = null;
+        this.mouseUseHeld = false;
+        this.syncUsingState();
+      }
+      return;
+    }
+    this.useBtn.classList.remove('hidden');
+    this.useBtn.classList.toggle('use-plant', action === 'plant');
+    this.useBtn.classList.toggle('use-defuse', action === 'defuse');
+    this.useBtn.textContent = action === 'plant' ? '按住装包' : '按住拆包';
+  }
+
+  public setBuyAvailable(available: boolean): void {
+    this.buyBtn.classList.toggle('hidden', !available);
   }
 
   public setCrouchActive(crouched: boolean): void {
@@ -319,23 +422,28 @@ export class TouchControlsOverlay {
     const wasMoving = this.moveActive;
     const wasFiring = this.currentlyFiring;
     const wasJumping = this.currentlyJumping;
+    const wasUsing = this.currentlyUsing;
 
     this.joystickTouchId = null;
     this.lookTouchId = null;
     this.rightFireTouchId = null;
     this.leftFireTouchId = null;
     this.jumpTouchId = null;
+    this.useTouchId = null;
     this.mouseFireHeld = false;
     this.mouseJumpHeld = false;
+    this.mouseUseHeld = false;
 
     this.moveActive = false;
     this.currentlyFiring = false;
     this.currentlyJumping = false;
+    this.currentlyUsing = false;
 
     this.resetJoystickVisual();
     this.leftFireBtn.classList.remove('pressed');
     this.rightFireBtn.classList.remove('pressed');
     this.jumpBtn.classList.remove('pressed');
+    this.useBtn.classList.remove('pressed');
 
     if (wasMoving) {
       this.callbacks.onMove?.(0, 0, false);
@@ -345,6 +453,9 @@ export class TouchControlsOverlay {
     }
     if (wasJumping) {
       this.callbacks.onJumpChange?.(false);
+    }
+    if (wasUsing) {
+      this.callbacks.onUseChange?.(false);
     }
   }
 
@@ -369,7 +480,6 @@ export class TouchControlsOverlay {
   private updatePortraitHint(): void {
     const isPortrait = window.innerHeight > window.innerWidth;
     if (!isPortrait) {
-      // Automatically hide on landscape and allow hint again if rotated back later
       this.portraitHintEl.classList.add('hidden');
       return;
     }
@@ -581,7 +691,6 @@ export class TouchControlsOverlay {
     this.rightFireBtn.addEventListener('touchend', endRightFire, { passive: false });
     this.rightFireBtn.addEventListener('touchcancel', endRightFire, { passive: false });
 
-    // Mouse fallback for ?touch=1 preview
     this.rightFireBtn.addEventListener('mousedown', (e) => {
       if (performance.now() - this.lastTouchEventMs < TOUCH_CLICK_GUARD_MS) return;
       e.stopPropagation();
@@ -681,7 +790,51 @@ export class TouchControlsOverlay {
     this.jumpBtn.addEventListener('mouseup', endMouseJump);
     this.jumpBtn.addEventListener('mouseleave', endMouseJump);
 
-    // --- 6. Discrete Action Buttons (Scope, Reload, Crouch toggle) ---
+    // --- 6. C4 Plant / Defuse Hold Button ---
+    this.useBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        this.lastTouchEventMs = performance.now();
+        if (this.useTouchId !== null) return;
+        const touch = e.changedTouches[0];
+        if (!touch) return;
+        this.useTouchId = touch.identifier;
+        this.useBtn.classList.add('pressed');
+        this.syncUsingState();
+      },
+      { passive: false },
+    );
+    const endUse = (e: TouchEvent): void => {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      if (this.useTouchId === null) return;
+      if (findTouchById(e.changedTouches, this.useTouchId)) {
+        this.useTouchId = null;
+        this.useBtn.classList.remove('pressed');
+        this.syncUsingState();
+      }
+    };
+    this.useBtn.addEventListener('touchend', endUse, { passive: false });
+    this.useBtn.addEventListener('touchcancel', endUse, { passive: false });
+    this.useBtn.addEventListener('mousedown', (e) => {
+      if (performance.now() - this.lastTouchEventMs < TOUCH_CLICK_GUARD_MS) return;
+      e.stopPropagation();
+      this.mouseUseHeld = true;
+      this.useBtn.classList.add('pressed');
+      this.syncUsingState();
+    });
+    const endMouseUse = (): void => {
+      if (!this.mouseUseHeld) return;
+      this.mouseUseHeld = false;
+      this.useBtn.classList.remove('pressed');
+      this.syncUsingState();
+    };
+    this.useBtn.addEventListener('mouseup', endMouseUse);
+    this.useBtn.addEventListener('mouseleave', endMouseUse);
+
+    // --- 7. Discrete Action Buttons ---
     this.bindTapButton(this.scopeBtn, () => {
       this.callbacks.onScopeToggle?.();
     });
@@ -691,6 +844,9 @@ export class TouchControlsOverlay {
     this.bindTapButton(this.crouchBtn, () => {
       this.setCrouchActive(!this.crouchActive);
       this.callbacks.onCrouchToggle?.();
+    });
+    this.bindTapButton(this.radioBtn, () => {
+      this.callbacks.onToggleRadio?.();
     });
   }
 
@@ -750,6 +906,14 @@ export class TouchControlsOverlay {
     if (nextJumping !== this.currentlyJumping) {
       this.currentlyJumping = nextJumping;
       this.callbacks.onJumpChange?.(nextJumping);
+    }
+  }
+
+  private syncUsingState(): void {
+    const nextUsing = this.useTouchId !== null || this.mouseUseHeld;
+    if (nextUsing !== this.currentlyUsing) {
+      this.currentlyUsing = nextUsing;
+      this.callbacks.onUseChange?.(nextUsing);
     }
   }
 

@@ -1,7 +1,10 @@
 import { isMapId } from '../shared/maps';
+import { isGameMode } from '../shared/protocol';
 import type { ClientMessage, RoomSummary, ServerMessage } from '../shared/protocol';
+import { isWeaponPreset } from '../shared/weapons';
 import { GameRoom } from './gameRoom';
 import type { ClientConnection, GameRoomConfig } from './gameRoom';
+import type { StatsStore } from './statsStore';
 
 export type { ClientConnection } from './gameRoom';
 
@@ -9,10 +12,23 @@ const MAX_NAME_LENGTH = 20;
 const MAX_ROOM_NAME_LENGTH = 40;
 
 export interface RoomManagerOptions {
+  statsStore?: StatsStore;
   roomDefaults?: Partial<
     Pick<
       GameRoomConfig,
-      'respawnDelaySec' | 'spawnProtectionSec' | 'matchEndDelaySec' | 'tickRate' | 'snapshotRate'
+      | 'respawnDelaySec'
+      | 'spawnProtectionSec'
+      | 'matchEndDelaySec'
+      | 'defuseBuyTimeSec'
+      | 'defuseRoundTimeSec'
+      | 'defuseRoundEndSec'
+      | 'bombPlantTimeSec'
+      | 'bombDefuseTimeSec'
+      | 'bombFuseTimeSec'
+      | 'smokeDurationSec'
+      | 'gunGameLadder'
+      | 'tickRate'
+      | 'snapshotRate'
     >
   >;
 }
@@ -32,11 +48,13 @@ function sanitizeRoomName(raw: string | undefined, fallback: string): string {
 export class RoomManager {
   private readonly clients = new Map<string, ClientConnection>();
   private readonly rooms = new Map<string, GameRoom>();
+  private readonly statsStore?: StatsStore;
   private readonly roomDefaults: NonNullable<RoomManagerOptions['roomDefaults']>;
   private clientSeq = 0;
   private roomSeq = 0;
 
   constructor(options?: RoomManagerOptions) {
+    this.statsStore = options?.statsStore;
     this.roomDefaults = options?.roomDefaults ?? {};
     this.createDefaultRooms();
   }
@@ -44,34 +62,54 @@ export class RoomManager {
   private createDefaultRooms(): void {
     const notifyChange = () => this.broadcastRoomListToLobby();
 
-    const dust2Tdm = new GameRoom({
-      id: 'default-dust2-tdm',
-      name: 'Dust2 团队死斗 (TDM)',
-      mode: 'tdm',
+    const dust2Defuse = new GameRoom({
+      id: 'default-dust2-defuse',
+      name: 'Dust2 经典爆破 (C4)',
+      mode: 'defuse',
       mapId: 'mini_dust2',
+      weaponPreset: 'all',
+      maxPlayers: 12,
+      scoreLimit: 8,
+      timeLimitSec: 1200,
+      persistent: true,
+      statsStore: this.statsStore,
+      onSummaryChange: notifyChange,
+      ...this.roomDefaults,
+    });
+
+    const infernoTdm = new GameRoom({
+      id: 'default-inferno-tdm',
+      name: '小镇 团队死斗 (TDM)',
+      mode: 'tdm',
+      mapId: 'mini_inferno',
+      weaponPreset: 'all',
       maxPlayers: 12,
       scoreLimit: 30,
       timeLimitSec: 600,
       persistent: true,
+      statsStore: this.statsStore,
       onSummaryChange: notifyChange,
       ...this.roomDefaults,
     });
 
-    const warehouseFfa = new GameRoom({
-      id: 'default-warehouse-ffa',
-      name: '迷你仓库 混战 (FFA)',
-      mode: 'ffa',
+    const warehouseGunGame = new GameRoom({
+      id: 'default-warehouse-gungame',
+      name: '迷你仓库 军备竞赛 (GunGame)',
+      mode: 'gungame',
       mapId: 'mini_warehouse',
+      weaponPreset: 'all',
       maxPlayers: 10,
-      scoreLimit: 25,
-      timeLimitSec: 480,
+      scoreLimit: 10,
+      timeLimitSec: 600,
       persistent: true,
+      statsStore: this.statsStore,
       onSummaryChange: notifyChange,
       ...this.roomDefaults,
     });
 
-    this.rooms.set(dust2Tdm.id, dust2Tdm);
-    this.rooms.set(warehouseFfa.id, warehouseFfa);
+    this.rooms.set(dust2Defuse.id, dust2Defuse);
+    this.rooms.set(infernoTdm.id, infernoTdm);
+    this.rooms.set(warehouseGunGame.id, warehouseGunGame);
   }
 
   public addClient(send: (msg: ServerMessage) => void): ClientConnection {
@@ -156,11 +194,19 @@ export class RoomManager {
           });
           return;
         }
-        if (msg.mode !== 'tdm' && msg.mode !== 'ffa') {
+        if (!isGameMode(msg.mode)) {
           client.send({
             type: 'error',
             code: 'INVALID_MODE',
             message: `Invalid mode: ${String(msg.mode)}`,
+          });
+          return;
+        }
+        if (msg.weaponPreset !== undefined && !isWeaponPreset(msg.weaponPreset)) {
+          client.send({
+            type: 'error',
+            code: 'INVALID_PRESET',
+            message: `Invalid weaponPreset: ${String(msg.weaponPreset)}`,
           });
           return;
         }
@@ -196,10 +242,12 @@ export class RoomManager {
           name: roomName,
           mapId: msg.mapId,
           mode: msg.mode,
+          weaponPreset: msg.weaponPreset ?? 'all',
           maxPlayers: Math.floor(msg.maxPlayers),
           scoreLimit: Math.floor(msg.scoreLimit),
           timeLimitSec: Math.floor(msg.timeLimitSec),
           persistent: false,
+          statsStore: this.statsStore,
           onSummaryChange: () => this.broadcastRoomListToLobby(),
           ...this.roomDefaults,
         });
@@ -276,15 +324,79 @@ export class RoomManager {
         return;
       }
 
+      case 'buy_item': {
+        const room = this.requireClientRoom(client);
+        if (!room) return;
+        room.handleBuyItem(client.id, msg.item);
+        return;
+      }
+
       case 'update_room_settings': {
         const room = this.requireClientRoom(client);
         if (!room) return;
         room.handleUpdateSettings(client.id, {
+          name: msg.name,
           mapId: msg.mapId,
           mode: msg.mode,
+          weaponPreset: msg.weaponPreset,
           scoreLimit: msg.scoreLimit,
           timeLimitSec: msg.timeLimitSec,
         });
+        return;
+      }
+
+      case 'kick_player': {
+        const room = this.requireClientRoom(client);
+        if (!room) return;
+        if (room.getHostId() !== client.id) {
+          client.send({
+            type: 'error',
+            code: 'NOT_HOST',
+            message: 'Only the room host can kick players.',
+          });
+          return;
+        }
+        if (msg.targetId === client.id) {
+          client.send({
+            type: 'error',
+            code: 'INVALID_TARGET',
+            message: 'Host cannot kick themselves.',
+          });
+          return;
+        }
+        const target = this.clients.get(msg.targetId);
+        if (!target || target.roomId !== room.id || !room.hasPlayer(target.id)) {
+          client.send({
+            type: 'error',
+            code: 'PLAYER_NOT_FOUND',
+            message: 'Target player is not in this room.',
+          });
+          return;
+        }
+
+        room.removePlayer(target.id);
+        target.send({
+          type: 'error',
+          code: 'KICKED',
+          message: '你已被房主移出房间。',
+        });
+        target.send({ type: 'room_left' });
+        target.send({ type: 'room_list', rooms: this.getRoomSummaries() });
+        this.broadcastRoomListToLobby(target.id);
+        return;
+      }
+
+      case 'radio': {
+        const room = this.requireClientRoom(client);
+        if (!room) return;
+        room.handleRadio(client.id, msg.code);
+        return;
+      }
+
+      case 'spectate_target': {
+        const room = this.requireClientRoom(client);
+        if (!room) return;
+        room.handleSpectateTarget(client.id, msg.targetId);
         return;
       }
 

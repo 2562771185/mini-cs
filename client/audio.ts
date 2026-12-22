@@ -200,8 +200,11 @@ export class AudioManager {
   }
 
   playShot(weaponId: WeaponId, distance?: number): void {
-    if (weaponId === 'he' || weaponId === 'flash') {
+    if (weaponId === 'he' || weaponId === 'flash' || weaponId === 'smoke') {
       this.playGrenadeThrow();
+      return;
+    }
+    if (weaponId === 'c4') {
       return;
     }
 
@@ -209,8 +212,28 @@ export class AudioManager {
     if (!env) return;
     const { ctx, out, noise } = env;
 
-    const maxRange = weaponId === 'awp' ? 85 : weaponId === 'knife' ? 14 : weaponId === 'usp' || weaponId === 'm4a1' ? 42 : 62;
-    const refDist = weaponId === 'awp' ? 18 : weaponId === 'knife' ? 5 : weaponId === 'usp' || weaponId === 'm4a1' ? 9 : 13;
+    const isSuppressed = weaponId === 'usp' || weaponId === 'm4a1' || weaponId === 'mp5';
+    const isShotgun = weaponId === 'nova' || weaponId === 'xm1014';
+    const maxRange =
+      weaponId === 'awp'
+        ? 85
+        : weaponId === 'knife'
+          ? 14
+          : isSuppressed
+            ? 40
+            : isShotgun
+              ? 68
+              : 62;
+    const refDist =
+      weaponId === 'awp'
+        ? 18
+        : weaponId === 'knife'
+          ? 5
+          : isSuppressed
+            ? 8.5
+            : isShotgun
+              ? 14
+              : 13;
     const vol = this.distanceAttenuation(distance, refDist, maxRange);
     if (vol <= 0.005) return;
 
@@ -234,6 +257,51 @@ export class AudioManager {
         this.playNoiseBurst(ctx, out, noise, now, 0.078, 0.36 * vol, 'bandpass', 2350 * pitchJitter, 1050, 1.35, 8);
         this.playNoiseBurst(ctx, out, noise, now, 0.04, 0.24 * vol, 'highpass', 3600, 1800, 0.9, 0);
         this.playTone(ctx, out, 'triangle', now + 0.01, 0.024, 1450 * pitchJitter, 820, 0.09 * vol, 0.001);
+        break;
+      }
+
+      case 'mp5': {
+        // High-frequency crisp suppressed SMG snap (MP5-SD)
+        this.playTone(ctx, out, 'sine', now, 0.055, 160 * pitchJitter, 72, 0.22 * vol, 0.001);
+        this.playNoiseBurst(ctx, out, noise, now, 0.062, 0.3 * vol, 'bandpass', 2750 * pitchJitter, 1350, 1.7, 5);
+        this.playNoiseBurst(ctx, out, noise, now, 0.032, 0.2 * vol, 'highpass', 4100, 2100, 1.1, 0);
+        this.playTone(ctx, out, 'triangle', now + 0.006, 0.02, 1820 * pitchJitter, 1050, 0.08 * vol, 0.001);
+        break;
+      }
+
+      case 'p90': {
+        // High-rate snappy high-pitched polymer PDW bark/buzz
+        this.playTone(ctx, out, 'triangle', now, 0.07, 225 * pitchJitter, 82, 0.34 * vol, 0.001);
+        this.playNoiseBurst(ctx, out, noise, now, 0.075, 0.44 * vol, 'bandpass', 2050 * pitchJitter, 880, 1.25, 14);
+        this.playNoiseBurst(ctx, out, noise, now, 0.036, 0.28 * vol, 'highpass', 3300, 1750, 0.95, 6);
+        this.playTone(ctx, out, 'sawtooth', now + 0.005, 0.026, 1350 * pitchJitter, 720, 0.1 * vol, 0.001);
+        break;
+      }
+
+      case 'nova': {
+        // Booming pump-action shotgun blast + delayed mechanical pump rack
+        this.playTone(ctx, out, 'sine', now, 0.24, 138 * pitchJitter, 32, 0.78 * vol, 0.002);
+        this.playTone(ctx, out, 'triangle', now, 0.16, 190 * pitchJitter, 48, 0.42 * vol, 0.002);
+        this.playNoiseBurst(ctx, out, noise, now, 0.27, 0.76 * vol, 'lowpass', 2600 * pitchJitter, 240, 0.75, 32);
+        this.playNoiseBurst(ctx, out, noise, now, 0.11, 0.52 * vol, 'bandpass', 1800 * pitchJitter, 620, 0.85, 18);
+
+        if (distance === undefined || distance < 10) {
+          const pumpVol = vol * 0.24;
+          // Chunk-back + chunk-forward pump rack
+          this.playNoiseBurst(ctx, out, noise, now + 0.28, 0.055, pumpVol, 'bandpass', 2100, 1350, 2.6);
+          this.playTone(ctx, out, 'triangle', now + 0.29, 0.04, 880, 520, pumpVol * 0.75, 0.002);
+          this.playNoiseBurst(ctx, out, noise, now + 0.43, 0.055, pumpVol, 'bandpass', 1950, 2850, 2.8);
+          this.playTone(ctx, out, 'triangle', now + 0.44, 0.04, 680, 1280, pumpVol * 0.7, 0.002);
+        }
+        break;
+      }
+
+      case 'xm1014': {
+        // Heavy rapid auto-shotgun thump + bolt clack
+        this.playTone(ctx, out, 'sine', now, 0.19, 148 * pitchJitter, 38, 0.68 * vol, 0.002);
+        this.playNoiseBurst(ctx, out, noise, now, 0.21, 0.72 * vol, 'lowpass', 2900 * pitchJitter, 320, 0.8, 28);
+        this.playNoiseBurst(ctx, out, noise, now, 0.085, 0.46 * vol, 'bandpass', 2100 * pitchJitter, 720, 0.9, 16);
+        this.playTone(ctx, out, 'square', now + 0.035, 0.03, 1080 * pitchJitter, 560, 0.12 * vol, 0.002);
         break;
       }
 
@@ -282,16 +350,24 @@ export class AudioManager {
   }
 
   playReload(weaponId: WeaponId): void {
-    if (weaponId === 'knife' || weaponId === 'he' || weaponId === 'flash') return;
+    if (
+      weaponId === 'knife' ||
+      weaponId === 'he' ||
+      weaponId === 'flash' ||
+      weaponId === 'smoke' ||
+      weaponId === 'c4'
+    ) {
+      return;
+    }
     const env = this.ensureReady();
     if (!env) return;
     const { ctx, out, noise } = env;
     const now = ctx.currentTime;
 
-    const isHeavy = weaponId === 'awp' || weaponId === 'ak47';
-    const scale = weaponId === 'awp' ? 1.25 : weaponId === 'usp' ? 0.78 : 1.0;
+    const isHeavy = weaponId === 'awp' || weaponId === 'ak47' || weaponId === 'nova' || weaponId === 'xm1014';
+    const scale = weaponId === 'awp' ? 1.25 : weaponId === 'p90' ? 1.15 : weaponId === 'usp' ? 0.78 : 1.0;
 
-    // 1. Mag latch release + mag slide out
+    // 1. Mag latch release + mag slide out (or first shell insert)
     this.playTone(ctx, out, 'triangle', now + 0.05, 0.035, 1600, 900, 0.14, 0.002);
     this.playNoiseBurst(ctx, out, noise, now + 0.08, 0.09, 0.12, 'bandpass', 2200, 1100, 2.4);
 
@@ -504,6 +580,147 @@ export class AudioManager {
 
     this.playTone(ctx, out, 'sine', now, 0.028, 1850, 2600, 0.14, 0.001);
     this.playTone(ctx, out, 'triangle', now + 0.018, 0.025, 2950, 2200, 0.1, 0.001);
+  }
+
+  playSmokeDeploy(distance?: number): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out, noise } = env;
+
+    const vol = this.distanceAttenuation(distance, 12, 46);
+    if (vol <= 0.008) return;
+
+    const now = ctx.currentTime;
+    // Initial pressurized canister pop + sustained hissing gas plume
+    this.playTone(ctx, out, 'triangle', now, 0.07, 290, 88, 0.3 * vol, 0.002);
+    this.playNoiseBurst(ctx, out, noise, now, 0.12, 0.34 * vol, 'bandpass', 2600, 1400, 1.4);
+    this.playNoiseBurst(ctx, out, noise, now + 0.04, 1.35, 0.28 * vol, 'bandpass', 3200, 1150, 1.15);
+    this.playNoiseBurst(ctx, out, noise, now + 0.08, 1.15, 0.18 * vol, 'highpass', 3800, 2100, 0.8);
+  }
+
+  playC4Beep(distance?: number, urgency = 0): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out } = env;
+
+    const clampedUrgency = clamp(urgency, 0, 1);
+    const vol = this.distanceAttenuation(distance, 14, 55);
+    if (vol <= 0.008) return;
+
+    const now = ctx.currentTime;
+    const freq = 2820 + clampedUrgency * 360;
+    const dur = 0.082 - clampedUrgency * 0.022;
+    this.playTone(ctx, out, 'sine', now, dur, freq, freq, 0.24 * vol, 0.002);
+    this.playTone(ctx, out, 'square', now, dur * 0.85, freq, freq, 0.06 * vol, 0.002);
+    this.playTone(ctx, out, 'sine', now, dur * 0.7, freq * 2, freq * 2, 0.05 * vol, 0.002);
+  }
+
+  playC4Plant(): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out } = env;
+    const now = ctx.currentTime;
+
+    // Rapid keypad entry tones + armed confirmation chirp
+    const notes = [1520, 1780, 2040, 2480];
+    for (let i = 0; i < notes.length; i++) {
+      this.playTone(ctx, out, 'triangle', now + i * 0.055, 0.045, notes[i], notes[i], 0.14, 0.002);
+    }
+    this.playTone(ctx, out, 'sine', now + 0.25, 0.14, 2880, 2880, 0.22, 0.003);
+  }
+
+  playC4Defuse(): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out, noise } = env;
+    const now = ctx.currentTime;
+
+    // Wire snip click + calm reassuring ascending disarm confirmation
+    this.playNoiseBurst(ctx, out, noise, now, 0.035, 0.2, 'highpass', 3200, 1900, 1.8);
+    this.playTone(ctx, out, 'sine', now + 0.045, 0.14, 659.25, 659.25, 0.18, 0.004); // E5
+    this.playTone(ctx, out, 'sine', now + 0.13, 0.16, 880.0, 880.0, 0.2, 0.004); // A5
+    this.playTone(ctx, out, 'sine', now + 0.22, 0.28, 1318.5, 1318.5, 0.22, 0.005); // E6
+  }
+
+  playC4Explode(distance?: number): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out, noise } = env;
+
+    const vol = this.distanceAttenuation(distance, 26, 120);
+    if (vol <= 0.008) return;
+
+    const now = ctx.currentTime;
+    // Massive earth-shaking C4 blast: sub-bass tremor + colossal shockwave + rubble tail
+    this.playTone(ctx, out, 'sine', now, 1.75, 88, 18, 0.95 * vol, 0.004);
+    this.playTone(ctx, out, 'sawtooth', now, 0.85, 66, 22, 0.45 * vol, 0.004);
+    this.playNoiseBurst(ctx, out, noise, now, 0.18, 0.88 * vol, 'highpass', 1600, 420, 0.65, 38);
+    this.playNoiseBurst(ctx, out, noise, now, 1.7, 0.92 * vol, 'lowpass', 2800, 95, 0.85, 35);
+    this.playNoiseBurst(ctx, out, noise, now + 0.25, 1.25, 0.34 * vol, 'bandpass', 1100, 260, 1.1, 14);
+  }
+
+  playMultiKill(streak: number): void {
+    if (streak < 2) return;
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out } = env;
+    const now = ctx.currentTime;
+
+    const clamped = Math.min(5, Math.floor(streak));
+    const chordMap: Record<number, number[]> = {
+      2: [523.25, 783.99], // C5 -> G5 (Double Kill)
+      3: [587.33, 739.99, 880.0], // D5 -> F#5 -> A5 (Triple Kill)
+      4: [659.25, 830.61, 987.77, 1318.51], // E5 -> G#5 -> B5 -> E6 (Quad Kill)
+      5: [698.46, 880.0, 1046.5, 1318.51, 1396.91], // F5 -> A5 -> C6 -> E6 -> F6 (ACE!)
+    };
+
+    const notes = chordMap[clamped] ?? chordMap[2];
+    for (let i = 0; i < notes.length; i++) {
+      const start = now + i * 0.068;
+      const isLast = i === notes.length - 1;
+      const dur = isLast ? 0.34 : 0.14;
+      const gain = isLast ? 0.2 : 0.15;
+      this.playTone(ctx, out, 'triangle', start, dur, notes[i], notes[i], gain, 0.005);
+      this.playTone(ctx, out, 'sine', start, dur * 1.1, notes[i] * 2, notes[i] * 2, gain * 0.32, 0.006);
+    }
+  }
+
+  playRadio(): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out, noise } = env;
+    const now = ctx.currentTime;
+
+    // Walkie-talkie squelch static + short tactical two-pip chirp
+    this.playNoiseBurst(ctx, out, noise, now, 0.055, 0.15, 'bandpass', 2400, 1700, 2.2);
+    this.playTone(ctx, out, 'sine', now + 0.03, 0.045, 1480, 1480, 0.12, 0.002);
+    this.playTone(ctx, out, 'sine', now + 0.085, 0.05, 1860, 1860, 0.13, 0.002);
+  }
+
+  playBuy(): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out, noise } = env;
+    const now = ctx.currentTime;
+
+    // Crisp metallic gear click + cash/equip chime
+    this.playNoiseBurst(ctx, out, noise, now, 0.04, 0.16, 'bandpass', 2800, 1600, 2.4);
+    this.playTone(ctx, out, 'triangle', now + 0.015, 0.055, 1280, 960, 0.14, 0.002);
+    this.playTone(ctx, out, 'sine', now + 0.055, 0.13, 1760, 2093, 0.16, 0.003);
+  }
+
+  playLevelUp(): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out, noise } = env;
+    const now = ctx.currentTime;
+
+    // GunGame weapon tier promotion fanfare + metallic chamber click
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    for (let i = 0; i < notes.length; i++) {
+      this.playTone(ctx, out, 'triangle', now + i * 0.055, i === 3 ? 0.24 : 0.1, notes[i], notes[i], 0.16, 0.003);
+    }
+    this.playNoiseBurst(ctx, out, noise, now + 0.18, 0.05, 0.14, 'bandpass', 2600, 1800, 2.6);
   }
 
   dispose(): void {

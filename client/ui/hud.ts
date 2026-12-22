@@ -1,29 +1,48 @@
-import { MAPS } from '../../shared/maps';
+import { MAPS, getBombSiteAt, isInBuyZone } from '../../shared/maps';
 import type { MapDef, MapId, Vec3 } from '../../shared/maps';
+import { RADIO_LIST, RADIO_MESSAGES } from '../../shared/protocol';
 import type {
+  BombSnapshot,
   GameEvent,
+  GameMode,
   Loadout,
   MatchState,
   PlayerSnapshot,
+  RadioCode,
+  RoundEndReason,
   ServerMessage,
+  SmokeSnapshot,
   Team,
 } from '../../shared/protocol';
-import { DEFAULT_LOADOUT, WEAPONS } from '../../shared/weapons';
-import type { WeaponId, WeaponSlot } from '../../shared/weapons';
+import {
+  DEFAULT_LOADOUT,
+  GUN_GAME_LADDER,
+  HELMET_UPGRADE_PRICE,
+  KEVLAR_HELMET_PRICE,
+  KEVLAR_PRICE,
+  WEAPONS,
+  getBuyableItemPrice,
+  isSlotAllowedByPreset,
+} from '../../shared/weapons';
+import type { BuyableItem, WeaponId, WeaponSlot } from '../../shared/weapons';
 import {
   formatMatchTime,
   getMapShortName,
   getWeaponDisplayName,
   getWeaponShortLabel,
 } from './lobby';
+import type { BombTouchAction } from './touchControls';
 
 export type KillFeedEntry = Extract<GameEvent, { kind: 'kill' }>;
+export type RadioEventEntry = Extract<GameEvent, { kind: 'radio' }>;
 export type ChatDisplayMessage = Extract<ServerMessage, { type: 'chat' }>;
 
 export interface HudUpdateState {
   match: MatchState | null;
   localPlayer: PlayerSnapshot | null;
   players: readonly PlayerSnapshot[];
+  bomb?: BombSnapshot | null;
+  smokes?: readonly SmokeSnapshot[];
   /** Optional client-predicted position for smooth 60fps radar & damage arcs. */
   localPos?: Vec3;
   /** Optional client-predicted yaw (radians, 0 = -Z) for smooth 60fps radar & damage arcs. */
@@ -45,6 +64,11 @@ export interface HudCallbacks {
   onRequestPointerLock?: () => void;
   onChatStateChange?: (open: boolean) => void;
   onSelectSlot?: (slot: WeaponSlot) => void;
+  onBuyItem?: (item: BuyableItem) => void;
+  onBuyMenuStateChange?: (open: boolean) => void;
+  onSendRadio?: (code: RadioCode) => void;
+  onRadioStateChange?: (open: boolean) => void;
+  onSpectateTarget?: (target: string | 'next' | 'prev' | null) => void;
 }
 
 interface ActiveDamageArc {
@@ -59,6 +83,15 @@ interface RadarPing {
   playerId?: string;
   x: number;
   z: number;
+  createdAt: number;
+  durationMs: number;
+}
+
+interface RadarBeacon {
+  x: number;
+  z: number;
+  color: string;
+  label?: string;
   createdAt: number;
   durationMs: number;
 }
@@ -80,6 +113,59 @@ interface DeathContext {
   headshot: boolean;
 }
 
+interface BuyItemDef {
+  item: BuyableItem;
+  label: string;
+  sub: string;
+}
+
+const BUY_CATEGORIES: ReadonlyArray<{ title: string; items: readonly BuyItemDef[] }> = [
+  {
+    title: '步枪 & 狙击',
+    items: [
+      { item: 'ak47', label: 'AK-47', sub: '30发 · 一枪爆头' },
+      { item: 'm4a1', label: 'M4A1-S', sub: '30发 · 消音稳控' },
+      { item: 'awp', label: 'AWP', sub: '5发 · 重型狙击' },
+    ],
+  },
+  {
+    title: '冲锋枪 (SMG)',
+    items: [
+      { item: 'mp5', label: 'MP5-SD', sub: '30发 · 消音跑打' },
+      { item: 'p90', label: 'P90', sub: '50发 · 高射速' },
+    ],
+  },
+  {
+    title: '霰弹枪',
+    items: [
+      { item: 'nova', label: 'Nova', sub: '8发 · 8弹片高赏金' },
+      { item: 'xm1014', label: 'XM1014', sub: '7发 · 连发霰弹' },
+    ],
+  },
+  {
+    title: '手枪',
+    items: [
+      { item: 'usp', label: 'USP-S', sub: '12发 · 精准消音' },
+      { item: 'deagle', label: 'Deagle', sub: '7发 · 重型手枪' },
+    ],
+  },
+  {
+    title: '防具与头盔',
+    items: [
+      { item: 'kevlar', label: '防弹衣', sub: '100 护甲减伤' },
+      { item: 'kevlar_helmet', label: '防弹衣 + 头盔', sub: '100 甲 + 头部防护' },
+    ],
+  },
+  {
+    title: '战术投掷物',
+    items: [
+      { item: 'he', label: '高爆手雷', sub: '范围破片伤害' },
+      { item: 'flash', label: '闪光弹', sub: '致盲干扰视野' },
+      { item: 'smoke', label: '烟雾弹', sub: '15s 遮蔽视线' },
+    ],
+  },
+];
+
 const MAX_KILLFEED_ITEMS = 5;
 const KILLFEED_LIFETIME_MS = 6000;
 const KILLFEED_FADE_MS = 500;
@@ -88,28 +174,48 @@ const CHAT_VISIBLE_IDLE_MS = 10000;
 const RADAR_SIZE = 160;
 const RADAR_SCALE_PX_PER_M = 3.1;
 const RADAR_PING_DURATION_MS = 2400;
+const RADAR_BEACON_DURATION_MS = 4500;
 
 function teamTextClass(team: Team): string {
   if (team === 'ct') return 'team-text-ct';
   if (team === 't') return 'team-text-t';
+  if (team === 'spec') return 'team-text-spec';
   return 'team-text-ffa';
 }
 
 function teamBadgeClass(team: Team): string {
   if (team === 'ct') return 'mc-badge mc-badge-ct';
   if (team === 't') return 'mc-badge mc-badge-t';
+  if (team === 'spec') return 'mc-badge mc-badge-spec';
   return 'mc-badge mc-badge-ffa';
 }
 
 function teamShortLabel(team: Team): string {
   if (team === 'ct') return 'CT';
   if (team === 't') return 'T';
+  if (team === 'spec') return '观战';
   return 'FFA';
+}
+
+function roundReasonText(reason: RoundEndReason): string {
+  switch (reason) {
+    case 'elimination':
+      return '全歼敌方阵营';
+    case 'bomb_exploded':
+      return 'C4 炸药包成功引爆';
+    case 'bomb_defused':
+      return 'C4 炸药包已被拆除';
+    case 'time_expired':
+      return '回合时间耗尽，防守成功';
+    case 'draw':
+      return '双方战平';
+  }
 }
 
 export class HudView {
   private readonly layer: HTMLDivElement;
   private readonly pointerLockBanner: HTMLDivElement;
+  private readonly buyModalLayer: HTMLDivElement;
   private readonly callbacks: HudCallbacks;
 
   private visible = false;
@@ -117,6 +223,8 @@ export class HudView {
   private pauseMenuOpen = false;
   private matchEnded = false;
   private chatOpen = false;
+  private buyMenuOpen = false;
+  private radioMenuOpen = false;
   private touchMode = false;
   private lastSlotTouchMs = 0;
 
@@ -127,8 +235,14 @@ export class HudView {
   private lastLocalYaw = 0;
   private lastLocalScoped = false;
   private lastLocalTeam: Team = 'ffa';
-  private lastMode: 'tdm' | 'ffa' = 'tdm';
+  private lastMode: GameMode = 'tdm';
   private lastPlayers: readonly PlayerSnapshot[] = [];
+  private lastLocalPlayer: PlayerSnapshot | null = null;
+  private lastMatch: MatchState | null = null;
+  private lastBomb: BombSnapshot | null = null;
+  private lastSmokes: readonly SmokeSnapshot[] = [];
+  private currentBombTouchAction: BombTouchAction = null;
+  private currentBuyAvailable = false;
 
   // Animation states
   private rafId: number | null = null;
@@ -141,9 +255,12 @@ export class HudView {
   private flashDurationMs = 0;
   private flashIntensity = 0;
   private hurtVignetteUntil = 0;
+  private multiKillUntil = 0;
+  private roundBannerUntil = 0;
   private nextDamageId = 1;
   private damageArcs: ActiveDamageArc[] = [];
   private radarPings: RadarPing[] = [];
+  private radarBeacons: RadarBeacon[] = [];
   private killItems: KillFeedItemState[] = [];
   private chatItems: ChatItemState[] = [];
   private deathContext: DeathContext | null = null;
@@ -175,14 +292,18 @@ export class HudView {
   // Killfeed
   private readonly killfeedEl: HTMLDivElement;
 
-  // Vitality refs
+  // Vitality + Armor + Money refs
   private readonly vitalityEl: HTMLDivElement;
   private readonly teamBadgeEl: HTMLSpanElement;
   private readonly spawnProtEl: HTMLSpanElement;
   private readonly hpValueEl: HTMLSpanElement;
   private readonly hpFillEl: HTMLDivElement;
+  private readonly armorValEl: HTMLSpanElement;
+  private readonly helmetTagEl: HTMLSpanElement;
+  private readonly moneyBadgeEl: HTMLSpanElement;
 
-  // Weapon & slot strip refs
+  // Weapon & slot strip refs (1-7)
+  private readonly weaponDockEl: HTMLDivElement;
   private readonly weaponNameEl: HTMLDivElement;
   private readonly ammoMagEl: HTMLSpanElement;
   private readonly ammoSepEl: HTMLSpanElement;
@@ -202,6 +323,30 @@ export class HudView {
   private readonly deathTimerEl: HTMLSpanElement;
   private readonly deathHintEl: HTMLDivElement;
 
+  // Defuse Bomb prompt, progress, round banner, multikill, spectator, radio
+  private readonly bombPromptEl: HTMLDivElement;
+  private readonly bombProgressEl: HTMLDivElement;
+  private readonly bombProgressLabelEl: HTMLDivElement;
+  private readonly bombProgressFillEl: HTMLDivElement;
+  private readonly roundBannerEl: HTMLDivElement;
+  private readonly roundBannerTitleEl: HTMLDivElement;
+  private readonly roundBannerSubEl: HTMLDivElement;
+  private readonly multiKillEl: HTMLDivElement;
+  private readonly multiKillMainEl: HTMLDivElement;
+  private readonly multiKillSubEl: HTMLDivElement;
+  private readonly spectatorBannerEl: HTMLDivElement;
+  private readonly specTargetNameEl: HTMLSpanElement;
+  private readonly specTargetMetaEl: HTMLSpanElement;
+  private readonly radioMenuEl: HTMLDivElement;
+
+  // Buy Menu Modal refs
+  private readonly buyMoneyEl: HTMLSpanElement;
+  private readonly buyStatusEl: HTMLSpanElement;
+  private readonly buyItemButtons: Map<
+    BuyableItem,
+    { btn: HTMLButtonElement; priceEl: HTMLSpanElement; statusEl: HTMLSpanElement }
+  > = new Map();
+
   // Chat refs
   private readonly chatContainerEl: HTMLDivElement;
   private readonly chatMessagesEl: HTMLDivElement;
@@ -220,7 +365,7 @@ export class HudView {
     this.flashOverlay.className = 'hud-flash-overlay';
     this.flashOverlay.dataset.testid = 'hud-flash';
 
-    // 2. Hurt / low-HP vignette
+    // 2. Hurt vignette
     this.hurtVignette = document.createElement('div');
     this.hurtVignette.className = 'hud-hurt-vignette';
 
@@ -327,7 +472,7 @@ export class HudView {
     this.killfeedEl.className = 'hud-killfeed';
     this.killfeedEl.dataset.testid = 'hud-killfeed';
 
-    // 10. Bottom-Left Vitality Panel
+    // 10. Bottom-Left Vitality + Armor + Money Panel
     this.vitalityEl = document.createElement('div');
     this.vitalityEl.className = 'hud-vitality';
     this.vitalityEl.dataset.testid = 'hud-vitality';
@@ -367,12 +512,32 @@ export class HudView {
     this.hpFillEl.className = 'hud-hp-fill';
     hpTrack.appendChild(this.hpFillEl);
 
-    this.vitalityEl.append(vitTop, hpTrack);
+    const vitSubRow = document.createElement('div');
+    vitSubRow.className = 'hud-vitality-sub';
 
-    // 11. Bottom-Right Weapon & Slot Strip
-    const weaponDock = document.createElement('div');
-    weaponDock.className = 'hud-weapon-dock';
-    weaponDock.dataset.testid = 'hud-weapon';
+    const armorChip = document.createElement('span');
+    armorChip.className = 'hud-armor-chip tabular';
+    armorChip.dataset.testid = 'hud-armor';
+    this.armorValEl = document.createElement('span');
+    this.armorValEl.textContent = '甲 100';
+    this.helmetTagEl = document.createElement('span');
+    this.helmetTagEl.className = 'hud-helmet-tag';
+    this.helmetTagEl.textContent = '头盔';
+    armorChip.append(this.armorValEl, this.helmetTagEl);
+
+    this.moneyBadgeEl = document.createElement('span');
+    this.moneyBadgeEl.className = 'hud-money-chip tabular hidden';
+    this.moneyBadgeEl.dataset.testid = 'hud-money';
+    this.moneyBadgeEl.textContent = '$800';
+
+    vitSubRow.append(armorChip, this.moneyBadgeEl);
+
+    this.vitalityEl.append(vitTop, hpTrack, vitSubRow);
+
+    // 11. Bottom-Right Weapon & Slot Strip (Slots 1–7)
+    this.weaponDockEl = document.createElement('div');
+    this.weaponDockEl.className = 'hud-weapon-dock';
+    this.weaponDockEl.dataset.testid = 'hud-weapon';
 
     const slotStrip = document.createElement('div');
     slotStrip.className = 'hud-slot-strip';
@@ -382,10 +547,12 @@ export class HudView {
       { slot: 3, defaultLabel: '战术刀', hasCount: false },
       { slot: 4, defaultLabel: '高爆雷', hasCount: true },
       { slot: 5, defaultLabel: '闪光弹', hasCount: true },
+      { slot: 6, defaultLabel: '烟雾弹', hasCount: true },
+      { slot: 7, defaultLabel: 'C4', hasCount: false },
     ];
     for (const def of slotDefs) {
       const item = document.createElement('div');
-      item.className = 'hud-slot-item';
+      item.className = def.slot === 7 ? 'hud-slot-item hud-slot-c4 hidden' : 'hud-slot-item';
       item.dataset.slot = String(def.slot);
       item.dataset.testid = `hud-slot-${def.slot}`;
 
@@ -469,7 +636,7 @@ export class HudView {
     this.reloadWrapEl.append(reloadLabelRow, reloadTrack);
 
     ammoPanel.append(this.weaponNameEl, ammoNums, this.reloadWrapEl);
-    weaponDock.append(slotStrip, ammoPanel);
+    this.weaponDockEl.append(slotStrip, ammoPanel);
 
     // 12. Death / Respawn Banner
     this.deathBannerEl = document.createElement('div');
@@ -511,7 +678,129 @@ export class HudView {
 
     this.deathBannerEl.append(deathTitle, killerRow, respawnRow, this.deathHintEl);
 
-    // 13. In-Game Chat Box
+    // 13. C4 Action Prompt & Progress Bar
+    this.bombPromptEl = document.createElement('div');
+    this.bombPromptEl.className = 'hud-bomb-prompt hidden';
+    this.bombPromptEl.dataset.testid = 'hud-bomb-prompt';
+
+    this.bombProgressEl = document.createElement('div');
+    this.bombProgressEl.className = 'hud-bomb-progress hidden';
+    this.bombProgressEl.dataset.testid = 'hud-bomb-progress';
+    this.bombProgressLabelEl = document.createElement('div');
+    this.bombProgressLabelEl.className = 'hud-bomb-progress-label';
+    const bombProgTrack = document.createElement('div');
+    bombProgTrack.className = 'hud-bomb-progress-track';
+    this.bombProgressFillEl = document.createElement('div');
+    this.bombProgressFillEl.className = 'hud-bomb-progress-fill';
+    bombProgTrack.appendChild(this.bombProgressFillEl);
+    this.bombProgressEl.append(this.bombProgressLabelEl, bombProgTrack);
+
+    // 14. Round End Short Banner
+    this.roundBannerEl = document.createElement('div');
+    this.roundBannerEl.className = 'hud-round-banner hidden';
+    this.roundBannerEl.dataset.testid = 'hud-round-banner';
+    this.roundBannerTitleEl = document.createElement('div');
+    this.roundBannerTitleEl.className = 'hud-round-banner-title';
+    this.roundBannerSubEl = document.createElement('div');
+    this.roundBannerSubEl.className = 'hud-round-banner-sub';
+    this.roundBannerEl.append(this.roundBannerTitleEl, this.roundBannerSubEl);
+
+    // 15. Multi-Kill Streak Banner
+    this.multiKillEl = document.createElement('div');
+    this.multiKillEl.className = 'hud-multikill hidden';
+    this.multiKillEl.dataset.testid = 'hud-multikill';
+    this.multiKillMainEl = document.createElement('div');
+    this.multiKillMainEl.className = 'hud-multikill-main';
+    this.multiKillSubEl = document.createElement('div');
+    this.multiKillSubEl.className = 'hud-multikill-sub';
+    this.multiKillEl.append(this.multiKillMainEl, this.multiKillSubEl);
+
+    // 16. Spectator Banner
+    this.spectatorBannerEl = document.createElement('div');
+    this.spectatorBannerEl.className = 'hud-spectator-banner hidden';
+    this.spectatorBannerEl.dataset.testid = 'spectator-banner';
+
+    const specPrevBtn = document.createElement('button');
+    specPrevBtn.type = 'button';
+    specPrevBtn.className = 'mc-btn mc-btn-sm spec-nav-btn';
+    specPrevBtn.dataset.testid = 'spec-prev-btn';
+    specPrevBtn.textContent = '◀ 上一个';
+    specPrevBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onSpectateTarget?.('prev');
+    });
+
+    const specCenter = document.createElement('div');
+    specCenter.className = 'spec-center';
+    const specTop = document.createElement('div');
+    specTop.className = 'spec-top-line';
+    const specTag = document.createElement('span');
+    specTag.className = 'mc-badge mc-badge-spec';
+    specTag.textContent = '观战视角';
+    this.specTargetNameEl = document.createElement('span');
+    this.specTargetNameEl.className = 'spec-target-name';
+    this.specTargetNameEl.textContent = '等待存活目标';
+    specTop.append(specTag, this.specTargetNameEl);
+
+    this.specTargetMetaEl = document.createElement('div');
+    this.specTargetMetaEl.className = 'spec-target-meta';
+    this.specTargetMetaEl.textContent = '点击左/右键或按 Space 切换目标';
+    specCenter.append(specTop, this.specTargetMetaEl);
+
+    const specNextBtn = document.createElement('button');
+    specNextBtn.type = 'button';
+    specNextBtn.className = 'mc-btn mc-btn-sm spec-nav-btn';
+    specNextBtn.dataset.testid = 'spec-next-btn';
+    specNextBtn.textContent = '下一个 ▶';
+    specNextBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onSpectateTarget?.('next');
+    });
+
+    this.spectatorBannerEl.append(specPrevBtn, specCenter, specNextBtn);
+
+    // 17. Tactical Radio Panel (Z key or Touch Radio button)
+    this.radioMenuEl = document.createElement('div');
+    this.radioMenuEl.className = 'hud-radio-menu hidden';
+    this.radioMenuEl.dataset.testid = 'radio-menu';
+
+    const radioHeader = document.createElement('div');
+    radioHeader.className = 'hud-radio-header';
+    const radioTitle = document.createElement('span');
+    radioTitle.textContent = '战术无线电 (1-7)';
+    const radioClose = document.createElement('button');
+    radioClose.type = 'button';
+    radioClose.className = 'hud-radio-close';
+    radioClose.textContent = '✕';
+    radioClose.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.closeRadioMenu();
+    });
+    radioHeader.append(radioTitle, radioClose);
+
+    const radioListEl = document.createElement('div');
+    radioListEl.className = 'hud-radio-list';
+    RADIO_LIST.forEach((def, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'hud-radio-item';
+      btn.dataset.testid = `radio-item-${def.code}`;
+      const num = document.createElement('span');
+      num.className = 'keycap';
+      num.textContent = String(idx + 1);
+      const lbl = document.createElement('span');
+      lbl.textContent = def.label;
+      btn.append(num, lbl);
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.callbacks.onSendRadio?.(def.code);
+        this.closeRadioMenu();
+      });
+      radioListEl.appendChild(btn);
+    });
+    this.radioMenuEl.append(radioHeader, radioListEl);
+
+    // 18. In-Game Chat & Radio Feed Box
     this.chatContainerEl = document.createElement('div');
     this.chatContainerEl.className = 'hud-chat';
     this.chatContainerEl.dataset.testid = 'hud-chat';
@@ -567,14 +856,20 @@ export class HudView {
       topBar,
       radarWrap,
       this.killfeedEl,
+      this.multiKillEl,
+      this.roundBannerEl,
+      this.bombPromptEl,
+      this.bombProgressEl,
+      this.radioMenuEl,
       this.chatContainerEl,
       this.vitalityEl,
-      weaponDock,
+      this.weaponDockEl,
       this.deathBannerEl,
+      this.spectatorBannerEl,
       this.flashOverlay,
     );
 
-    // 14. Click-to-Play / Pointer Lock Banner (sibling layer with pointer-events: auto)
+    // 19. Click-to-Play / Pointer Lock Banner
     this.pointerLockBanner = document.createElement('div');
     this.pointerLockBanner.className = 'pointer-lock-banner hidden';
     this.pointerLockBanner.dataset.testid = 'pointer-lock-banner';
@@ -586,7 +881,7 @@ export class HudView {
     lockTitle.textContent = '点击画面锁定鼠标开始对战 · ESC 打开菜单';
     const lockSub = document.createElement('div');
     lockSub.className = 'pointer-lock-sub';
-    lockSub.textContent = 'B 切换装备 · Tab 查看记分板 · T 打开聊天';
+    lockSub.textContent = 'B 买枪/换装 · Z 无线电 · F 检视 · Tab 记分板 · T 聊天';
     lockCard.append(lockTitle, lockSub);
     this.pointerLockBanner.appendChild(lockCard);
 
@@ -594,7 +889,99 @@ export class HudView {
       this.callbacks.onRequestPointerLock?.();
     });
 
-    parent.append(this.layer, this.pointerLockBanner);
+    // 20. Defuse Buy Menu Modal (B key / Touch Shop button)
+    this.buyModalLayer = document.createElement('div');
+    this.buyModalLayer.className = 'buy-modal-layer hidden';
+    this.buyModalLayer.dataset.testid = 'buy-menu';
+    this.buyModalLayer.addEventListener('click', (e) => {
+      if (e.target === this.buyModalLayer) {
+        this.closeBuyMenu();
+      }
+    });
+
+    const buyCard = document.createElement('div');
+    buyCard.className = 'buy-modal-card';
+
+    const buyHeader = document.createElement('div');
+    buyHeader.className = 'buy-modal-header';
+
+    const buyTitleGroup = document.createElement('div');
+    buyTitleGroup.className = 'buy-title-group';
+    const buyTitle = document.createElement('h2');
+    buyTitle.className = 'pause-title';
+    buyTitle.textContent = '战术军械商店';
+    this.buyMoneyEl = document.createElement('span');
+    this.buyMoneyEl.className = 'buy-money-val tabular';
+    this.buyMoneyEl.dataset.testid = 'buy-menu-money';
+    this.buyMoneyEl.textContent = '$800';
+    this.buyStatusEl = document.createElement('span');
+    this.buyStatusEl.className = 'buy-status-hint';
+    this.buyStatusEl.textContent = '购买期开放中';
+    buyTitleGroup.append(buyTitle, this.buyMoneyEl, this.buyStatusEl);
+
+    const buyCloseBtn = document.createElement('button');
+    buyCloseBtn.type = 'button';
+    buyCloseBtn.className = 'mc-btn mc-btn-sm mc-btn-primary';
+    buyCloseBtn.dataset.testid = 'buy-menu-close';
+    buyCloseBtn.textContent = '关闭 (B)';
+    buyCloseBtn.addEventListener('click', () => this.closeBuyMenu());
+    buyHeader.append(buyTitleGroup, buyCloseBtn);
+
+    const buyBody = document.createElement('div');
+    buyBody.className = 'buy-modal-body';
+
+    for (const cat of BUY_CATEGORIES) {
+      const catBox = document.createElement('div');
+      catBox.className = 'buy-category';
+      const catTitle = document.createElement('div');
+      catTitle.className = 'buy-category-title';
+      catTitle.textContent = cat.title;
+
+      const list = document.createElement('div');
+      list.className = 'buy-items-list';
+
+      for (const def of cat.items) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'buy-item-btn';
+        btn.dataset.testid = `buy-item-${def.item}`;
+
+        const topRow = document.createElement('div');
+        topRow.className = 'buy-item-top';
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'buy-item-name';
+        nameSpan.textContent = def.label;
+        const priceSpan = document.createElement('span');
+        priceSpan.className = 'buy-item-price tabular';
+        priceSpan.textContent = `$${getBuyableItemPrice(def.item)}`;
+        topRow.append(nameSpan, priceSpan);
+
+        const bottomRow = document.createElement('div');
+        bottomRow.className = 'buy-item-bottom';
+        const subSpan = document.createElement('span');
+        subSpan.className = 'buy-item-sub';
+        subSpan.textContent = def.sub;
+        const statusSpan = document.createElement('span');
+        statusSpan.className = 'buy-item-owned';
+        bottomRow.append(subSpan, statusSpan);
+
+        btn.append(topRow, bottomRow);
+        btn.addEventListener('click', () => {
+          this.callbacks.onBuyItem?.(def.item);
+        });
+
+        this.buyItemButtons.set(def.item, { btn, priceEl: priceSpan, statusEl: statusSpan });
+        list.appendChild(btn);
+      }
+
+      catBox.append(catTitle, list);
+      buyBody.appendChild(catBox);
+    }
+
+    buyCard.append(buyHeader, buyBody);
+    this.buyModalLayer.appendChild(buyCard);
+
+    parent.append(this.layer, this.pointerLockBanner, this.buyModalLayer);
   }
 
   public show(): void {
@@ -609,6 +996,8 @@ export class HudView {
     this.layer.classList.add('hidden');
     this.pointerLockBanner.classList.add('hidden');
     this.closeChatInput();
+    this.closeBuyMenu();
+    this.closeRadioMenu();
     this.stopAnimLoop();
     this.resetMatchEffects();
   }
@@ -642,6 +1031,10 @@ export class HudView {
 
   public setPauseMenuOpen(open: boolean): void {
     this.pauseMenuOpen = open;
+    if (open) {
+      this.closeBuyMenu();
+      this.closeRadioMenu();
+    }
     this.updatePointerLockBanner();
   }
 
@@ -650,8 +1043,172 @@ export class HudView {
     if (ended) {
       this.deathBannerEl.classList.add('hidden');
       this.scopeEl.classList.add('hidden');
+      this.bombPromptEl.classList.add('hidden');
+      this.bombProgressEl.classList.add('hidden');
+      this.spectatorBannerEl.classList.add('hidden');
+      this.closeBuyMenu();
+      this.closeRadioMenu();
     }
     this.updatePointerLockBanner();
+  }
+
+  public getBombTouchAction(): BombTouchAction {
+    return this.currentBombTouchAction;
+  }
+
+  public isBuyAvailable(): boolean {
+    return this.currentBuyAvailable;
+  }
+
+  public openBuyMenu(): void {
+    if (!this.visible || this.matchEnded) return;
+    this.closeRadioMenu();
+    this.closeChatInput();
+    this.buyMenuOpen = true;
+    this.buyModalLayer.classList.remove('hidden');
+    this.refreshBuyMenuStates();
+    this.updatePointerLockBanner();
+    this.callbacks.onBuyMenuStateChange?.(true);
+  }
+
+  public closeBuyMenu(): void {
+    if (!this.buyMenuOpen) return;
+    this.buyMenuOpen = false;
+    this.buyModalLayer.classList.add('hidden');
+    this.updatePointerLockBanner();
+    this.callbacks.onBuyMenuStateChange?.(false);
+  }
+
+  public isBuyMenuOpen(): boolean {
+    return this.buyMenuOpen;
+  }
+
+  public openRadioMenu(): void {
+    if (!this.visible || this.matchEnded || this.pauseMenuOpen || this.buyMenuOpen) return;
+    if (this.radioMenuOpen) return;
+    this.radioMenuOpen = true;
+    this.radioMenuEl.classList.remove('hidden');
+    this.callbacks.onRadioStateChange?.(true);
+  }
+
+  public closeRadioMenu(): void {
+    if (!this.radioMenuOpen) return;
+    this.radioMenuOpen = false;
+    this.radioMenuEl.classList.add('hidden');
+    this.callbacks.onRadioStateChange?.(false);
+  }
+
+  public toggleRadioMenu(): void {
+    if (this.radioMenuOpen) {
+      this.closeRadioMenu();
+    } else {
+      this.openRadioMenu();
+    }
+  }
+
+  public isRadioMenuOpen(): boolean {
+    return this.radioMenuOpen;
+  }
+
+  public selectRadioByIndex(index: number): void {
+    const def = RADIO_LIST[index];
+    if (!def) return;
+    this.callbacks.onSendRadio?.(def.code);
+    this.closeRadioMenu();
+  }
+
+  public showMultiKill(streak: number): void {
+    if (streak < 2) return;
+    const now = performance.now();
+    this.multiKillUntil = now + 2400;
+
+    let mainText = '双杀';
+    let subText = 'DOUBLE KILL';
+    let tierClass = 'mk-2';
+    if (streak === 3) {
+      mainText = '三杀';
+      subText = 'TRIPLE KILL';
+      tierClass = 'mk-3';
+    } else if (streak === 4) {
+      mainText = '四杀';
+      subText = 'QUAD KILL';
+      tierClass = 'mk-4';
+    } else if (streak >= 5) {
+      mainText = streak === 5 ? '五杀 ACE!' : `${streak} 连杀 ACE!`;
+      subText = 'UNSTOPPABLE ACE';
+      tierClass = 'mk-5';
+    }
+
+    this.multiKillMainEl.textContent = mainText;
+    this.multiKillSubEl.textContent = subText;
+    this.multiKillEl.className = `hud-multikill ${tierClass}`;
+    this.multiKillEl.style.opacity = '1';
+  }
+
+  public showRoundBanner(
+    winner: 'ct' | 't' | 'draw',
+    reason: RoundEndReason,
+    roundNumber: number,
+  ): void {
+    this.roundBannerUntil = performance.now() + 3800;
+    this.roundBannerEl.className = `hud-round-banner round-win-${winner}`;
+    if (winner === 'ct') {
+      this.roundBannerTitleEl.textContent = `CT 蓝方赢得第 ${roundNumber} 回合`;
+    } else if (winner === 't') {
+      this.roundBannerTitleEl.textContent = `T 橙方赢得第 ${roundNumber} 回合`;
+    } else {
+      this.roundBannerTitleEl.textContent = `第 ${roundNumber} 回合平局`;
+    }
+    this.roundBannerSubEl.textContent = roundReasonText(reason);
+    this.roundBannerEl.style.opacity = '1';
+  }
+
+  public addRadarBeacon(pos: Vec3, team: Team = 'ct', label?: string): void {
+    const color =
+      team === 't' ? '#f4a261' : team === 'ffa' ? '#2ec4b6' : '#4ea8de';
+    this.radarBeacons.push({
+      x: pos.x,
+      z: pos.z,
+      color,
+      label,
+      createdAt: performance.now(),
+      durationMs: RADAR_BEACON_DURATION_MS,
+    });
+    if (this.radarBeacons.length > 12) {
+      this.radarBeacons.shift();
+    }
+  }
+
+  public pushRadioMessage(event: RadioEventEntry): void {
+    const def = RADIO_MESSAGES[event.code];
+    const row = document.createElement('div');
+    row.className = `chat-msg chat-radio chat-team-${event.senderTeam}`;
+
+    const tag = document.createElement('span');
+    tag.className = 'chat-radio-tag';
+    tag.textContent = '[无线电]';
+
+    const sender = document.createElement('span');
+    sender.className = `chat-sender ${teamTextClass(event.senderTeam)}`;
+    sender.textContent = event.callout
+      ? `${event.senderName} (${event.callout}):`
+      : `${event.senderName}:`;
+
+    const text = document.createElement('span');
+    text.className = 'chat-text';
+    text.textContent = def ? def.text : event.code;
+
+    row.append(tag, sender, text);
+    this.chatMessagesEl.appendChild(row);
+    this.chatMessagesEl.scrollTop = this.chatMessagesEl.scrollHeight;
+
+    this.chatItems.push({ el: row, createdAt: performance.now() });
+    while (this.chatItems.length > MAX_CHAT_ITEMS) {
+      const oldest = this.chatItems.shift();
+      oldest?.el.remove();
+    }
+
+    this.addRadarBeacon({ x: event.x, y: event.y, z: event.z }, event.senderTeam);
   }
 
   public resetMatchEffects(): void {
@@ -663,13 +1220,23 @@ export class HudView {
     this.hurtVignette.style.opacity = '0';
     this.hitmarkerStart = 0;
     this.hitmarkerEl.style.opacity = '0';
+    this.multiKillUntil = 0;
+    this.multiKillEl.classList.add('hidden');
+    this.roundBannerUntil = 0;
+    this.roundBannerEl.classList.add('hidden');
+    this.bombPromptEl.classList.add('hidden');
+    this.bombProgressEl.classList.add('hidden');
+    this.currentBombTouchAction = null;
+    this.currentBuyAvailable = false;
     for (const arc of this.damageArcs) {
       arc.el.remove();
     }
     this.damageArcs = [];
     this.radarPings = [];
+    this.radarBeacons = [];
     this.deathContext = null;
     this.deathBannerEl.classList.add('hidden');
+    this.spectatorBannerEl.classList.add('hidden');
     for (const item of this.killItems) {
       item.el.remove();
     }
@@ -685,7 +1252,11 @@ export class HudView {
 
   public update(state: HudUpdateState): void {
     const { match, localPlayer, players } = state;
+    this.lastMatch = match;
+    this.lastLocalPlayer = localPlayer;
     this.lastPlayers = players;
+    this.lastBomb = state.bomb ?? null;
+    this.lastSmokes = state.smokes ?? [];
 
     if (state.loadout) {
       this.currentLoadout = { ...state.loadout };
@@ -696,7 +1267,7 @@ export class HudView {
       if (!this.currentMap || this.currentMap.id !== match.mapId) {
         this.setMap(match.mapId);
       }
-      this.updateTopBar(match, localPlayer, players);
+      this.updateTopBar(match, localPlayer, players, this.lastBomb);
     }
 
     if (localPlayer) {
@@ -708,25 +1279,31 @@ export class HudView {
         : { x: localPlayer.x, y: localPlayer.y, z: localPlayer.z };
       this.lastLocalYaw = state.localYaw ?? localPlayer.yaw;
 
-      // Sync active primary/secondary name into slot strip if server loadout differs
-      if (localPlayer.activeSlot === 1 && localPlayer.weaponId !== this.currentLoadout.primary) {
-        const w = WEAPONS[localPlayer.weaponId];
-        if (w && w.slot === 1) {
-          this.currentLoadout = {
-            ...this.currentLoadout,
-            primary: localPlayer.weaponId as Loadout['primary'],
-          };
-        }
-      } else if (
-        localPlayer.activeSlot === 2 &&
-        localPlayer.weaponId !== this.currentLoadout.secondary
-      ) {
-        const w = WEAPONS[localPlayer.weaponId];
-        if (w && w.slot === 2) {
-          this.currentLoadout = {
-            ...this.currentLoadout,
-            secondary: localPlayer.weaponId as Loadout['secondary'],
-          };
+      const isSpectator = localPlayer.team === 'spec';
+      const isDefuseDeadSpec =
+        match?.mode === 'defuse' && !localPlayer.alive && match.phase === 'playing';
+
+      // Sync active primary/secondary slot label in non-gungame modes
+      if (match?.mode !== 'gungame') {
+        if (localPlayer.activeSlot === 1 && localPlayer.weaponId !== this.currentLoadout.primary) {
+          const w = WEAPONS[localPlayer.weaponId];
+          if (w && w.slot === 1) {
+            this.currentLoadout = {
+              ...this.currentLoadout,
+              primary: localPlayer.weaponId as Loadout['primary'],
+            };
+          }
+        } else if (
+          localPlayer.activeSlot === 2 &&
+          localPlayer.weaponId !== this.currentLoadout.secondary
+        ) {
+          const w = WEAPONS[localPlayer.weaponId];
+          if (w && w.slot === 2) {
+            this.currentLoadout = {
+              ...this.currentLoadout,
+              secondary: localPlayer.weaponId as Loadout['secondary'],
+            };
+          }
         }
       }
 
@@ -735,13 +1312,14 @@ export class HudView {
       this.targetSpreadGap = Math.max(4, Math.min(48, 4 + spread * 320));
 
       // Scope & crosshair visibility
-      const showScope = localPlayer.alive && localPlayer.scoped && !this.matchEnded;
+      const showScope = !isSpectator && localPlayer.alive && localPlayer.scoped && !this.matchEnded;
       this.scopeEl.classList.toggle('hidden', !showScope);
-      const showCrosshair = localPlayer.alive && !localPlayer.scoped && !this.matchEnded;
+      const showCrosshair =
+        !isSpectator && localPlayer.alive && !localPlayer.scoped && !this.matchEnded;
       this.crosshairEl.classList.toggle('hidden', !showCrosshair);
 
-      // Sync snapshot flashBlindSec as fallback if flash overlay isn't already running stronger
-      if (localPlayer.flashBlindSec > 0.05) {
+      // Snapshot flash fallback
+      if (localPlayer.flashBlindSec > 0.05 && !isSpectator) {
         const now = performance.now();
         const remainingMs = this.flashStart + this.flashDurationMs - now;
         if (remainingMs < localPlayer.flashBlindSec * 600) {
@@ -749,20 +1327,36 @@ export class HudView {
         }
       }
 
-      this.updateVitality(localPlayer, Boolean(state.spawnProtected));
-      this.updateWeaponDock(localPlayer);
-      this.updateDeathBanner(localPlayer);
+      this.vitalityEl.classList.toggle('hidden', isSpectator);
+      this.weaponDockEl.classList.toggle('hidden', isSpectator);
+
+      if (!isSpectator) {
+        this.updateVitality(localPlayer, Boolean(state.spawnProtected), match);
+        this.updateWeaponDock(localPlayer, match);
+      }
+
+      this.updateBombHud(localPlayer, match, this.lastBomb);
+      this.updateBuyAvailability(localPlayer, match);
+      this.updateDeathAndSpectatorBanner(localPlayer, match, players, isSpectator, isDefuseDeadSpec);
+
+      if (this.buyMenuOpen) {
+        this.refreshBuyMenuStates();
+      }
     } else {
       this.scopeEl.classList.add('hidden');
       this.crosshairEl.classList.add('hidden');
       this.deathBannerEl.classList.add('hidden');
+      this.spectatorBannerEl.classList.add('hidden');
+      this.bombPromptEl.classList.add('hidden');
+      this.bombProgressEl.classList.add('hidden');
+      this.currentBombTouchAction = null;
+      this.currentBuyAvailable = false;
     }
   }
 
   public pushKill(event: KillFeedEntry): void {
     const now = performance.now();
 
-    // Capture death context if local player was killed
     if (this.localPlayerId && event.victimId === this.localPlayerId) {
       this.deathContext = {
         killerName: event.killerName,
@@ -832,7 +1426,6 @@ export class HudView {
 
     const arcEl = document.createElement('div');
     arcEl.className = 'damage-arc';
-    // Arc drawn cleanly at 12 o'clock (top center of 240x240 ring)
     arcEl.innerHTML = `
       <svg viewBox="0 0 240 240" fill="none">
         <path d="M 78 24 A 104 104 0 0 1 162 24" stroke="#ef476f" stroke-width="10" stroke-linecap="round" stroke-opacity="0.92"/>
@@ -919,6 +1512,7 @@ export class HudView {
 
   public openChatInput(): void {
     if (!this.visible || this.chatOpen) return;
+    this.closeRadioMenu();
     this.chatOpen = true;
     this.chatContainerEl.classList.add('chat-open');
     this.chatInputRowEl.classList.remove('hidden');
@@ -954,6 +1548,7 @@ export class HudView {
     this.clearChat();
     this.layer.remove();
     this.pointerLockBanner.remove();
+    this.buyModalLayer.remove();
   }
 
   private updatePointerLockBanner(): void {
@@ -962,6 +1557,7 @@ export class HudView {
       !this.touchMode &&
       !this.pointerLocked &&
       !this.pauseMenuOpen &&
+      !this.buyMenuOpen &&
       !this.chatOpen &&
       !this.matchEnded;
     this.pointerLockBanner.classList.toggle('hidden', !shouldShow);
@@ -971,9 +1567,82 @@ export class HudView {
     match: MatchState,
     localPlayer: PlayerSnapshot | null,
     players: readonly PlayerSnapshot[],
+    bomb: BombSnapshot | null,
   ): void {
+    this.timerEl.classList.remove('timer-urgent', 'timer-c4-armed');
+
+    if (match.mode === 'defuse') {
+      this.topLeftBox.className = 'hud-score-box score-ct';
+      this.topLeftLabel.textContent = 'CT 回合';
+      this.topLeftVal.className = 'hud-score-value team-text-ct tabular';
+      this.topLeftVal.textContent = String(match.scores.ct);
+
+      this.topRightBox.className = 'hud-score-box score-t';
+      this.topRightLabel.textContent = 'T 回合';
+      this.topRightVal.className = 'hud-score-value team-text-t tabular';
+      this.topRightVal.textContent = String(match.scores.t);
+
+      if (bomb?.state === 'planted') {
+        this.timerEl.textContent = `C4 ${formatMatchTime(bomb.fuseRemainingSec)}`;
+        this.timerEl.classList.add('timer-urgent', 'timer-c4-armed');
+        this.matchMetaEl.textContent = `已安放于 ${bomb.site ?? ''} 点 · 第 ${match.roundNumber}/${match.maxRounds} 回合`;
+      } else if (match.roundPhase === 'buy') {
+        this.timerEl.textContent = formatMatchTime(match.roundTimerSec);
+        this.matchMetaEl.textContent = `第 ${match.roundNumber} 回合 · 购买期 ${Math.ceil(match.buyTimeRemainingSec)}s`;
+      } else if (match.roundPhase === 'round_end') {
+        this.timerEl.textContent = formatMatchTime(match.roundTimerSec);
+        this.matchMetaEl.textContent = `第 ${match.roundNumber} 回合结算 · 目标 ${match.scoreLimit} 胜`;
+      } else {
+        this.timerEl.textContent = formatMatchTime(match.roundTimerSec);
+        this.timerEl.classList.toggle(
+          'timer-urgent',
+          match.roundTimerSec > 0 && match.roundTimerSec <= 20,
+        );
+        this.matchMetaEl.textContent = `第 ${match.roundNumber}/${match.maxRounds} 回合 · ${getMapShortName(match.mapId)}`;
+      }
+      return;
+    }
+
+    if (match.mode === 'gungame') {
+      const maxLv = GUN_GAME_LADDER.length;
+      const levelNum = Math.max(1, Math.min(maxLv, localPlayer?.gunGameLevel || 1));
+      const myLvIdx = levelNum - 1;
+      const curWep = GUN_GAME_LADDER[myLvIdx];
+      const nextWep = myLvIdx + 1 < maxLv ? GUN_GAME_LADDER[myLvIdx + 1] : null;
+      const activePlayers = players.filter((p) => p.team !== 'spec');
+      const leader = [...activePlayers].sort(
+        (a, b) => b.gunGameLevel - a.gunGameLevel || b.kills - a.kills,
+      )[0];
+
+      this.timerEl.textContent = formatMatchTime(match.timeRemainingSec);
+      this.timerEl.classList.toggle(
+        'timer-urgent',
+        match.timeRemainingSec > 0 && match.timeRemainingSec <= 30,
+      );
+
+      this.topLeftBox.className = 'hud-score-box score-ffa-left';
+      this.topLeftLabel.textContent = '武器进度';
+      this.topLeftVal.className = 'hud-score-value team-text-ffa tabular';
+      this.topLeftVal.textContent = `Lv${levelNum}/${maxLv}`;
+
+      this.topRightBox.className = 'hud-score-box score-ffa-right';
+      this.topRightLabel.textContent = '领跑进度';
+      this.topRightVal.className = 'hud-score-value team-text-t tabular';
+      this.topRightVal.textContent = leader
+        ? `Lv${Math.max(1, Math.min(maxLv, leader.gunGameLevel || 1))}`
+        : '-';
+
+      this.matchMetaEl.textContent = nextWep
+        ? `${getWeaponShortLabel(curWep)} → ${getWeaponShortLabel(nextWep)}`
+        : `终极 ${getWeaponShortLabel(curWep)} 决胜！`;
+      return;
+    }
+
     this.timerEl.textContent = formatMatchTime(match.timeRemainingSec);
-    this.timerEl.classList.toggle('timer-urgent', match.timeRemainingSec > 0 && match.timeRemainingSec <= 30);
+    this.timerEl.classList.toggle(
+      'timer-urgent',
+      match.timeRemainingSec > 0 && match.timeRemainingSec <= 30,
+    );
 
     if (match.mode === 'tdm') {
       this.topLeftBox.className = 'hud-score-box score-ct';
@@ -988,7 +1657,8 @@ export class HudView {
 
       this.matchMetaEl.textContent = `${getMapShortName(match.mapId)} · 目标 ${match.scoreLimit} 击杀`;
     } else {
-      const sorted = [...players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
+      const combatPlayers = players.filter((p) => p.team !== 'spec');
+      const sorted = [...combatPlayers].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
       const leader = sorted[0];
       const selfRank = localPlayer
         ? sorted.findIndex((p) => p.id === localPlayer.id) + 1
@@ -1011,7 +1681,11 @@ export class HudView {
     }
   }
 
-  private updateVitality(player: PlayerSnapshot, spawnProtected: boolean): void {
+  private updateVitality(
+    player: PlayerSnapshot,
+    spawnProtected: boolean,
+    match: MatchState | null,
+  ): void {
     const hp = Math.max(0, Math.round(player.alive ? player.hp : 0));
     this.hpValueEl.textContent = String(hp);
     this.hpFillEl.style.width = `${Math.min(100, hp)}%`;
@@ -1023,17 +1697,37 @@ export class HudView {
     this.teamBadgeEl.textContent = teamShortLabel(player.team);
 
     this.spawnProtEl.classList.toggle('hidden', !(spawnProtected && player.alive));
+
+    const armor = Math.max(0, Math.round(player.armor ?? 0));
+    this.armorValEl.textContent = `甲 ${armor}`;
+    this.armorValEl.style.color = armor > 0 ? 'var(--ct)' : 'var(--text-muted)';
+    this.helmetTagEl.classList.toggle('hidden', !(armor > 0 && player.hasHelmet));
+
+    const showMoney = match?.mode === 'defuse';
+    this.moneyBadgeEl.classList.toggle('hidden', !showMoney);
+    if (showMoney) {
+      this.moneyBadgeEl.textContent = `$${Math.max(0, Math.round(player.money ?? 0))}`;
+    }
   }
 
-  private updateSlotLabels(): void {
+  private updateSlotLabels(match?: MatchState | null, player?: PlayerSnapshot | null): void {
     const slot1 = this.slotNameElements.get(1);
-    if (slot1) slot1.textContent = getWeaponShortLabel(this.currentLoadout.primary);
+    if (slot1) {
+      if (match?.mode === 'gungame' && player) {
+        const levelNum = Math.max(1, Math.min(GUN_GAME_LADDER.length, player.gunGameLevel || 1));
+        slot1.textContent = getWeaponShortLabel(GUN_GAME_LADDER[levelNum - 1]);
+      } else if (match?.mode === 'defuse' && player && player.hasPrimary === false) {
+        slot1.textContent = '无主武器';
+      } else {
+        slot1.textContent = getWeaponShortLabel(this.currentLoadout.primary);
+      }
+    }
     const slot2 = this.slotNameElements.get(2);
     if (slot2) slot2.textContent = getWeaponShortLabel(this.currentLoadout.secondary);
   }
 
-  private updateWeaponDock(player: PlayerSnapshot): void {
-    this.updateSlotLabels();
+  private updateWeaponDock(player: PlayerSnapshot, match: MatchState | null): void {
+    this.updateSlotLabels(match, player);
 
     const wepDef = WEAPONS[player.weaponId];
     this.weaponNameEl.textContent = getWeaponDisplayName(player.weaponId);
@@ -1043,8 +1737,23 @@ export class HudView {
       this.ammoMagEl.textContent = '∞';
       this.ammoSepEl.classList.add('hidden');
       this.ammoReserveEl.classList.add('hidden');
+    } else if (wepDef.kind === 'c4') {
+      this.ammoMagEl.textContent = 'C4';
+      this.ammoSepEl.classList.add('hidden');
+      this.ammoReserveEl.classList.add('hidden');
     } else if (wepDef.kind === 'grenade') {
-      const count = player.weaponId === 'he' ? (player.hasHe ? 1 : 0) : player.hasFlash ? 1 : 0;
+      const count =
+        player.weaponId === 'he'
+          ? player.hasHe
+            ? 1
+            : 0
+          : player.weaponId === 'flash'
+            ? player.hasFlash
+              ? 1
+              : 0
+            : player.hasSmoke
+              ? 1
+              : 0;
       this.ammoMagEl.textContent = String(count);
       if (count === 0) this.ammoMagEl.classList.add('ammo-empty');
       this.ammoSepEl.classList.add('hidden');
@@ -1072,25 +1781,228 @@ export class HudView {
       this.reloadWrapEl.classList.add('hidden');
     }
 
-    // 1-5 Slot strip
+    // 1-7 Slot strip
     const heCountEl = this.slotCountElements.get(4);
     if (heCountEl) heCountEl.textContent = player.hasHe ? '1' : '0';
     const flashCountEl = this.slotCountElements.get(5);
     if (flashCountEl) flashCountEl.textContent = player.hasFlash ? '1' : '0';
+    const smokeCountEl = this.slotCountElements.get(6);
+    if (smokeCountEl) smokeCountEl.textContent = player.hasSmoke ? '1' : '0';
+
+    const preset = match?.weaponPreset ?? 'all';
+    const isGunGame = match?.mode === 'gungame';
+    const missingDefusePrimary = match?.mode === 'defuse' && player.hasPrimary === false;
 
     for (const [slot, el] of this.slotElements.entries()) {
+      if (slot === 7) {
+        el.classList.toggle('hidden', !player.hasC4);
+      } else if (isGunGame) {
+        el.classList.toggle('hidden', slot !== player.activeSlot && slot !== 3);
+      } else {
+        const allowed = isSlotAllowedByPreset(preset, slot);
+        el.classList.toggle('hidden', !allowed);
+      }
       el.classList.toggle('active', player.activeSlot === slot);
-      const depleted = (slot === 4 && !player.hasHe) || (slot === 5 && !player.hasFlash);
+      const depleted =
+        (slot === 1 && missingDefusePrimary) ||
+        (slot === 4 && !player.hasHe) ||
+        (slot === 5 && !player.hasFlash) ||
+        (slot === 6 && !player.hasSmoke);
       el.classList.toggle('depleted', depleted);
     }
   }
 
-  private updateDeathBanner(player: PlayerSnapshot): void {
-    if (player.alive || this.matchEnded) {
-      this.deathBannerEl.classList.add('hidden');
-      if (player.alive) {
-        this.deathContext = null;
+  private updateBombHud(
+    player: PlayerSnapshot,
+    match: MatchState | null,
+    bomb: BombSnapshot | null,
+  ): void {
+    this.currentBombTouchAction = null;
+
+    if (!match || match.mode !== 'defuse' || !player.alive || this.matchEnded) {
+      this.bombPromptEl.classList.add('hidden');
+      this.bombProgressEl.classList.add('hidden');
+      return;
+    }
+
+    // Progress bar when local player is actively planting or defusing
+    const isPlanting = bomb?.planterId === player.id && bomb.plantProgress > 0.005;
+    const isDefusing = bomb?.defuserId === player.id && bomb.defuseProgress > 0.005;
+
+    if (isPlanting && bomb) {
+      this.bombProgressEl.classList.remove('hidden');
+      this.bombProgressEl.className = 'hud-bomb-progress prog-plant';
+      this.bombProgressLabelEl.textContent = `正在安放 C4... ${Math.round(bomb.plantProgress * 100)}%`;
+      this.bombProgressFillEl.style.width = `${Math.min(100, bomb.plantProgress * 100).toFixed(1)}%`;
+    } else if (isDefusing && bomb) {
+      this.bombProgressEl.classList.remove('hidden');
+      this.bombProgressEl.className = 'hud-bomb-progress prog-defuse';
+      this.bombProgressLabelEl.textContent = `正在拆除 C4... ${Math.round(bomb.defuseProgress * 100)}%`;
+      this.bombProgressFillEl.style.width = `${Math.min(100, bomb.defuseProgress * 100).toFixed(1)}%`;
+    } else {
+      this.bombProgressEl.classList.add('hidden');
+    }
+
+    // Action prompt & contextual mobile touch action
+    if (
+      player.team === 't' &&
+      player.hasC4 &&
+      (!bomb || bomb.state === 'carried') &&
+      match.roundPhase !== 'round_end' &&
+      this.currentMap
+    ) {
+      const site = getBombSiteAt(this.currentMap, this.lastLocalPos);
+      if (site) {
+        this.currentBombTouchAction = 'plant';
+        this.bombPromptEl.textContent = this.touchMode
+          ? `已进入 ${site.name} · 按住「按住装包」安放 C4`
+          : `已进入 ${site.name} · 按住 E 安放 C4`;
+        this.bombPromptEl.className = 'hud-bomb-prompt prompt-plant';
+        return;
       }
+    }
+
+    if (player.team === 'ct' && bomb?.state === 'planted') {
+      const dist = Math.hypot(
+        this.lastLocalPos.x - bomb.x,
+        this.lastLocalPos.y - bomb.y,
+        this.lastLocalPos.z - bomb.z,
+      );
+      if (dist <= 2.4) {
+        this.currentBombTouchAction = 'defuse';
+        this.bombPromptEl.textContent = this.touchMode
+          ? `靠近 ${bomb.site ?? ''} 点 C4 · 按住「按住拆包」拆除`
+          : `靠近 ${bomb.site ?? ''} 点 C4 · 按住 E 拆除`;
+        this.bombPromptEl.className = 'hud-bomb-prompt prompt-defuse';
+        return;
+      }
+    }
+
+    this.bombPromptEl.classList.add('hidden');
+  }
+
+  private updateBuyAvailability(player: PlayerSnapshot, match: MatchState | null): void {
+    if (
+      !match ||
+      match.mode !== 'defuse' ||
+      !player.alive ||
+      (player.team !== 'ct' && player.team !== 't') ||
+      match.roundPhase === 'round_end' ||
+      match.buyTimeRemainingSec <= 0
+    ) {
+      this.currentBuyAvailable = false;
+      return;
+    }
+    const inZone = this.currentMap
+      ? isInBuyZone(this.currentMap, player.team, this.lastLocalPos)
+      : true;
+    this.currentBuyAvailable = inZone;
+  }
+
+  private refreshBuyMenuStates(): void {
+    const lp = this.lastLocalPlayer;
+    const match = this.lastMatch;
+    const money = Math.max(0, Math.round(lp?.money ?? 0));
+    this.buyMoneyEl.textContent = `$${money}`;
+
+    const isDefuse = match?.mode === 'defuse';
+    const buyTimeLeft = Math.max(0, Math.ceil(match?.buyTimeRemainingSec ?? 0));
+    const canBuyNow = this.currentBuyAvailable && isDefuse;
+
+    if (!isDefuse) {
+      this.buyStatusEl.textContent = '仅经典爆破模式开放商店';
+    } else if (!lp?.alive) {
+      this.buyStatusEl.textContent = '阵亡状态无法购买';
+    } else if (buyTimeLeft <= 0) {
+      this.buyStatusEl.textContent = '本回合购买时间已结束';
+    } else if (!canBuyNow) {
+      this.buyStatusEl.textContent = '需在己方出生点购买区内';
+    } else {
+      this.buyStatusEl.textContent = `购买期剩余 ${buyTimeLeft}s · 一键购买`;
+    }
+
+    for (const [item, ui] of this.buyItemButtons.entries()) {
+      let price = getBuyableItemPrice(item);
+      let owned = false;
+      let ownedLabel = '';
+
+      if (lp) {
+        if (item === 'kevlar') {
+          owned = lp.armor >= 100;
+          ownedLabel = owned ? '已满甲' : '';
+        } else if (item === 'kevlar_helmet') {
+          if (lp.armor >= 100 && lp.hasHelmet) {
+            owned = true;
+            ownedLabel = '已拥有';
+          } else if (lp.armor >= 100 && !lp.hasHelmet) {
+            price = HELMET_UPGRADE_PRICE;
+            ownedLabel = '升级头盔';
+          }
+        } else if (item === 'he') {
+          owned = lp.hasHe;
+          ownedLabel = owned ? '已携带' : '';
+        } else if (item === 'flash') {
+          owned = lp.hasFlash;
+          ownedLabel = owned ? '已携带' : '';
+        } else if (item === 'smoke') {
+          owned = lp.hasSmoke;
+          ownedLabel = owned ? '已携带' : '';
+        } else if (lp.weaponId === item) {
+          owned = true;
+          ownedLabel = '已装备';
+        }
+      }
+
+      ui.priceEl.textContent = `$${price}`;
+      ui.statusEl.textContent = ownedLabel;
+      const affordable = money >= price;
+      ui.btn.disabled = !canBuyNow || owned || !affordable;
+      ui.btn.classList.toggle('buy-owned', owned);
+      ui.btn.classList.toggle('buy-unaffordable', !owned && !affordable);
+    }
+  }
+
+  private updateDeathAndSpectatorBanner(
+    player: PlayerSnapshot,
+    match: MatchState | null,
+    players: readonly PlayerSnapshot[],
+    isSpectator: boolean,
+    isDefuseDeadSpec: boolean,
+  ): void {
+    if (this.matchEnded) {
+      this.deathBannerEl.classList.add('hidden');
+      this.spectatorBannerEl.classList.add('hidden');
+      return;
+    }
+
+    if (isSpectator || isDefuseDeadSpec) {
+      this.deathBannerEl.classList.add('hidden');
+      this.spectatorBannerEl.classList.remove('hidden');
+
+      const target = player.spectatingTargetId
+        ? players.find((p) => p.id === player.spectatingTargetId)
+        : null;
+      if (target) {
+        this.specTargetNameEl.className = `spec-target-name ${teamTextClass(target.team)}`;
+        this.specTargetNameEl.textContent = target.name;
+        this.specTargetMetaEl.textContent = `HP ${Math.round(target.hp)} · 甲 ${Math.round(target.armor)} · ${getWeaponDisplayName(target.weaponId)}${isDefuseDeadSpec ? ' · 等待下回合复活' : ''}`;
+      } else {
+        this.specTargetNameEl.className = 'spec-target-name';
+        this.specTargetNameEl.textContent = isDefuseDeadSpec
+          ? '本回合已阵亡，等待回合结束'
+          : '自由观战中（暂无存活目标）';
+        this.specTargetMetaEl.textContent = this.touchMode
+          ? '点击左右按钮切换观战视角'
+          : '左键 / 右键 / Space 切换观战目标';
+      }
+      return;
+    }
+
+    this.spectatorBannerEl.classList.add('hidden');
+
+    if (player.alive) {
+      this.deathBannerEl.classList.add('hidden');
+      this.deathContext = null;
       return;
     }
 
@@ -1108,6 +2020,9 @@ export class HudView {
       this.deathHsEl.classList.add('hidden');
     }
     this.deathTimerEl.textContent = `${Math.max(0, player.respawnTimerSec).toFixed(1)}s`;
+    if (match?.mode === 'gungame') {
+      this.deathHintEl.textContent = '军备竞赛模式：击杀对手自动升级武器';
+    }
   }
 
   private startAnimLoop(): void {
@@ -1164,10 +2079,30 @@ export class HudView {
       this.hurtVignette.style.opacity = '0';
     }
 
-    // 5. Directional damage arcs
+    // 5. Multi-kill & Round banners smooth fade-out
+    if (this.multiKillUntil > 0) {
+      const rem = this.multiKillUntil - now;
+      if (rem <= 0) {
+        this.multiKillUntil = 0;
+        this.multiKillEl.classList.add('hidden');
+      } else if (rem < 500) {
+        this.multiKillEl.style.opacity = Math.max(0, rem / 500).toFixed(2);
+      }
+    }
+    if (this.roundBannerUntil > 0) {
+      const rem = this.roundBannerUntil - now;
+      if (rem <= 0) {
+        this.roundBannerUntil = 0;
+        this.roundBannerEl.classList.add('hidden');
+      } else if (rem < 550) {
+        this.roundBannerEl.style.opacity = Math.max(0, rem / 550).toFixed(2);
+      }
+    }
+
+    // 6. Directional damage arcs
     this.updateDamageArcs(now);
 
-    // 6. Killfeed auto-fade (6s)
+    // 7. Killfeed auto-fade (6s)
     for (let i = this.killItems.length - 1; i >= 0; i--) {
       const item = this.killItems[i];
       const age = now - item.createdAt;
@@ -1180,7 +2115,7 @@ export class HudView {
       }
     }
 
-    // 7. Chat idle auto-fade
+    // 8. Chat/radio idle auto-fade
     if (!this.chatOpen) {
       for (const item of this.chatItems) {
         const age = now - item.createdAt;
@@ -1197,7 +2132,7 @@ export class HudView {
       }
     }
 
-    // 8. Tactical radar render
+    // 9. Tactical radar render
     this.renderRadar(now);
   }
 
@@ -1209,7 +2144,6 @@ export class HudView {
       return 0;
     }
     const progress = elapsed / this.flashDurationMs;
-    // Hold peak blind for first 35% of duration, then smooth power ease-out
     const holdRatio = 0.35;
     if (progress <= holdRatio) {
       return this.flashIntensity;
@@ -1260,11 +2194,9 @@ export class HudView {
 
     ctx.clearRect(0, 0, size, size);
 
-    // Radar background
     ctx.fillStyle = '#0c131d';
     ctx.fillRect(0, 0, size, size);
 
-    // Subtle range circles & tactical cross
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -1276,7 +2208,6 @@ export class HudView {
     ctx.lineTo(size, cy);
     ctx.stroke();
 
-    // Rotate & translate world space: yaw=0 -> -Z North is UP on radar
     if (this.currentMap) {
       ctx.save();
       ctx.translate(cx, cy);
@@ -1284,35 +2215,38 @@ export class HudView {
       ctx.scale(scale, scale);
       ctx.translate(-px, -pz);
 
-      // Playable floor outline
       const b = this.currentMap.bounds;
       ctx.fillStyle = 'rgba(30, 44, 62, 0.42)';
       ctx.fillRect(b.minX, b.minZ, b.maxX - b.minX, b.maxZ - b.minZ);
 
-      // Map boxes from MapDef.boxes
       for (const box of this.currentMap.boxes) {
         if (box.id === 'ground' || box.max.y <= 0) continue;
         const w = box.max.x - box.min.x;
         const d = box.max.z - box.min.z;
 
-        // Overhead roofs / lintels: keep corridors readable
         if (box.min.y >= 3.5) {
           ctx.fillStyle = 'rgba(148, 163, 184, 0.1)';
           ctx.fillRect(box.min.x, box.min.z, w, d);
           continue;
         }
 
-        // Walkable elevated platforms / stairs
         const isWalkableDeck =
-          box.max.y <= 2.05 &&
-          (box.material === 'concrete' || box.material === 'floor_tile') &&
+          box.max.y <= 2.45 &&
+          (box.material === 'concrete' ||
+            box.material === 'floor_tile' ||
+            box.material === 'site_floor' ||
+            box.material === 'terracotta') &&
           (box.id.includes('platform') ||
             box.id.includes('step') ||
             box.id.includes('deck') ||
-            box.id.includes('ramp'));
+            box.id.includes('ramp') ||
+            box.id.includes('pad'));
 
         if (isWalkableDeck) {
-          ctx.fillStyle = 'rgba(84, 114, 146, 0.45)';
+          ctx.fillStyle =
+            box.material === 'site_floor'
+              ? 'rgba(239, 71, 111, 0.24)'
+              : 'rgba(84, 114, 146, 0.45)';
           ctx.fillRect(box.min.x, box.min.z, w, d);
           ctx.strokeStyle = 'rgba(148, 178, 210, 0.25)';
           ctx.lineWidth = 0.22;
@@ -1337,10 +2271,18 @@ export class HudView {
         ctx.lineWidth = 0.25;
         ctx.strokeRect(box.min.x, box.min.z, w, d);
       }
+
+      // Active smoke clouds on radar
+      for (const sm of this.lastSmokes) {
+        ctx.fillStyle = 'rgba(190, 204, 218, 0.5)';
+        ctx.beginPath();
+        ctx.arc(sm.x, sm.z, sm.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
       ctx.restore();
     }
 
-    // Helper to project world (wx, wz) into rotated radar canvas coordinates
     const cosY = Math.cos(yaw);
     const sinY = Math.sin(yaw);
     const maxRadius = size / 2 - 9;
@@ -1359,6 +2301,22 @@ export class HudView {
       return { rx: cx + ox, ry: cy + oy, clamped };
     };
 
+    // Bomb site A / B markers on radar (defuse mode)
+    if (this.lastMode === 'defuse' && this.currentMap?.bombSites) {
+      ctx.font = 'bold 10px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (const site of this.currentMap.bombSites) {
+        const pt = projectPoint(site.center.x, site.center.z);
+        ctx.fillStyle = 'rgba(244, 162, 97, 0.24)';
+        ctx.beginPath();
+        ctx.arc(pt.rx, pt.ry, 7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f4a261';
+        ctx.fillText(site.id, pt.rx, pt.ry + 0.5);
+      }
+    }
+
     // Local FOV wedge pointing UP (-PI/2)
     const halfFovRad = ((this.lastLocalScoped ? 25 : 75) * Math.PI) / 360;
     const fovGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 56);
@@ -1371,8 +2329,11 @@ export class HudView {
     ctx.closePath();
     ctx.fill();
 
-    // Teammates (TDM only)
-    if (this.lastMode === 'tdm' && (this.lastLocalTeam === 'ct' || this.lastLocalTeam === 't')) {
+    // Teammates (TDM & Defuse)
+    if (
+      (this.lastMode === 'tdm' || this.lastMode === 'defuse') &&
+      (this.lastLocalTeam === 'ct' || this.lastLocalTeam === 't')
+    ) {
       const mateColor = this.lastLocalTeam === 'ct' ? '#4ea8de' : '#f4a261';
       for (const p of this.lastPlayers) {
         if (!p.alive || p.id === this.localPlayerId || p.team !== this.lastLocalTeam) continue;
@@ -1387,7 +2348,49 @@ export class HudView {
       }
     }
 
-    // Enemy recent-fire pings (red pulsing dot)
+    // Bomb indicator on radar (planted for all, dropped for T)
+    if (
+      this.lastBomb &&
+      (this.lastBomb.state === 'planted' ||
+        (this.lastBomb.state === 'dropped' && this.lastLocalTeam === 't'))
+    ) {
+      const pt = projectPoint(this.lastBomb.x, this.lastBomb.z);
+      const pulse = 0.5 + 0.5 * Math.sin(now * 0.012);
+      ctx.strokeStyle = `rgba(239, 71, 111, ${(0.5 + pulse * 0.5).toFixed(2)})`;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(pt.rx, pt.ry, 5 + pulse * 4, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = this.lastBomb.state === 'planted' ? '#ef476f' : '#f4a261';
+      ctx.fillRect(pt.rx - 3, pt.ry - 3, 6, 6);
+    }
+
+    // Tactical Radio Beacons (pulsing cyan/gold rings)
+    for (let i = this.radarBeacons.length - 1; i >= 0; i--) {
+      const beacon = this.radarBeacons[i];
+      const age = now - beacon.createdAt;
+      if (age >= beacon.durationMs) {
+        this.radarBeacons.splice(i, 1);
+        continue;
+      }
+      const alpha = Math.max(0, 1 - age / beacon.durationMs);
+      const pt = projectPoint(beacon.x, beacon.z);
+      const radius = 4 + ((age % 900) / 900) * 12;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = beacon.color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(pt.rx, pt.ry, radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = beacon.color;
+      ctx.beginPath();
+      ctx.arc(pt.rx, pt.ry, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Enemy recent-fire pings
     for (let i = this.radarPings.length - 1; i >= 0; i--) {
       const ping = this.radarPings[i];
       const age = now - ping.createdAt;
@@ -1398,7 +2401,6 @@ export class HudView {
       const alpha = Math.max(0, 1 - age / ping.durationMs);
       const pt = projectPoint(ping.x, ping.z);
 
-      // Expanding pulse ring
       const ringRadius = 4 + ((age % 700) / 700) * 8;
       ctx.strokeStyle = `rgba(239, 71, 111, ${(alpha * 0.7).toFixed(2)})`;
       ctx.lineWidth = 1.4;
@@ -1406,14 +2408,13 @@ export class HudView {
       ctx.arc(pt.rx, pt.ry, ringRadius, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Solid core dot
       ctx.fillStyle = `rgba(239, 71, 111, ${alpha.toFixed(2)})`;
       ctx.beginPath();
       ctx.arc(pt.rx, pt.ry, 3.8, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Local player directional chevron at center (pointing UP)
+    // Local player directional chevron at center
     ctx.save();
     ctx.translate(cx, cy);
     ctx.fillStyle = '#42ff95';
@@ -1429,7 +2430,7 @@ export class HudView {
     ctx.stroke();
     ctx.restore();
 
-    // Rotating North "N" compass indicator on rim
+    // Rotating North "N" compass indicator
     const nRadius = size / 2 - 11;
     const nx = cx + Math.sin(yaw) * nRadius;
     const ny = cy - Math.cos(yaw) * nRadius;
@@ -1450,24 +2451,19 @@ export class HudView {
       if (i === 0) continue;
       const pos = i * 58;
       const half = Math.abs(i) % 2 === 0 ? 11 : 6;
-      // Horizontal axis ticks
       ticks.push(`<line x1="${pos}" y1="${-half}" x2="${pos}" y2="${half}" stroke="#06080b" stroke-width="2"/>`);
-      // Vertical axis ticks
       ticks.push(`<line x1="${-half}" y1="${pos}" x2="${half}" y2="${pos}" stroke="#06080b" stroke-width="2"/>`);
     }
     return `
       <svg style="width:84vmin;height:84vmin;display:block;overflow:visible;" viewBox="-500 -500 1000 1000" fill="none">
         <circle cx="0" cy="0" r="488" stroke="#0b1016" stroke-width="18"/>
         <circle cx="0" cy="0" r="478" stroke="rgba(148,163,184,0.22)" stroke-width="1.5"/>
-        <!-- Outer heavy sniper posts -->
         <line x1="-485" y1="0" x2="-270" y2="0" stroke="#05070a" stroke-width="5.5"/>
         <line x1="270" y1="0" x2="485" y2="0" stroke="#05070a" stroke-width="5.5"/>
         <line x1="0" y1="270" x2="0" y2="485" stroke="#05070a" stroke-width="5.5"/>
-        <!-- Ultra-crisp hairlines -->
         <line x1="-485" y1="0" x2="485" y2="0" stroke="#05070a" stroke-width="1.5"/>
         <line x1="0" y1="-485" x2="0" y2="485" stroke="#05070a" stroke-width="1.5"/>
         ${ticks.join('')}
-        <!-- Subtle center red precision dot -->
         <circle cx="0" cy="0" r="2.2" fill="#ef476f"/>
       </svg>
     `;

@@ -1,8 +1,10 @@
 import {
   BASE_SPEED,
+  BOMB_FUSE_TIME_SEC,
   WEAPONS,
   getEyePosition,
   getMap,
+  getSprayStepDelta,
   type GameEvent,
   type MapDef,
   type MapId,
@@ -15,7 +17,8 @@ import {
 import { AudioManager } from './audio';
 import { ControlsManager } from './controls';
 import { SceneManager, type ShotHitType } from './engine/sceneManager';
-import { NetClient } from './net';
+import { GyroAimController } from './gyro';
+import { NetClient, lerpAngle } from './net';
 import { UIManager } from './ui/uiManager';
 
 const FIXED_SIM_DT = 1 / 60;
@@ -23,6 +26,8 @@ const MAX_SIM_STEPS_PER_FRAME = 4;
 const SPAWN_PROTECTION_UI_MS = 1500;
 const FOOTSTEP_DISTANCE_M = 2.15;
 const DRY_FIRE_COOLDOWN_MS = 260;
+const SPRAY_RESET_MS = 420;
+const KILLCAM_DURATION_MS = 1400;
 
 function distance3D(a: Vec3, b: Vec3): number {
   return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
@@ -37,6 +42,7 @@ class MiniCSApp {
   private readonly scene: SceneManager;
   private readonly audio: AudioManager;
   private readonly controls: ControlsManager;
+  private readonly gyro: GyroAimController;
   private readonly net: NetClient;
 
   private selfId: string | null = null;
@@ -54,10 +60,23 @@ class MiniCSApp {
 
   private prevAlive = false;
   private wasReloading = false;
+  private wasPlanting = false;
+  private wasDefusing = false;
   private spawnProtectUntilMs = 0;
   private footstepDistAccum = 0;
   private recoilBloom = 0;
+  private sprayShotIndex = 0;
+  private lastShotTimeMs = 0;
   private lastDryFireMs = 0;
+  private lastLocalInspectMs = 0;
+  private nextC4BeepMs = 0;
+
+  // Killcam state after local death
+  private killcamUntilMs = 0;
+  private killcamAttackerPos: Vec3 | null = null;
+  private killcamYaw = 0;
+  private killcamPitch = 0;
+
   private suppressAutoPauseOnUnlock = false;
   private matchEndedShown = false;
   private disposed = false;
@@ -84,13 +103,33 @@ class MiniCSApp {
     this.controls = new ControlsManager(viewportEl);
     this.net = new NetClient();
 
-    // Sync persisted UI settings & touch mode to controls & audio
+    // Sync persisted UI settings & touch mode to controls, gyro & audio
     const initialSettings = this.ui.getSettings();
     this.controls.setSensitivity(initialSettings.sensitivity);
     this.controls.setTouchMode(this.ui.isTouchMode());
     this.ui.setTouchCrouchState(this.controls.isTouchCrouched());
     this.audio.setMasterVolume(initialSettings.masterVolume);
     this.audio.setMuted(initialSettings.muted);
+
+    this.gyro = new GyroAimController(
+      (dx, dy) => {
+        if (
+          !this.currentRoom ||
+          !this.controls.isTouchMode() ||
+          this.ui.isAnyOverlayOpen() ||
+          this.latestMatch?.phase !== 'playing'
+        ) {
+          return;
+        }
+        const localSnap = this.getLocalSnapshot();
+        if (!localSnap?.alive) return;
+        this.controls.addTouchLook(dx, dy);
+      },
+      { sensitivity: initialSettings.gyroSensitivity },
+    );
+    if (initialSettings.gyroEnabled && this.gyro.isSupported()) {
+      void this.gyro.enable();
+    }
 
     this.bindUICallbacks();
     this.bindControlsCallbacks();
@@ -104,6 +143,7 @@ class MiniCSApp {
 
     this.ui.setConnected(false, '连接中...');
     this.refreshServerInfo();
+    this.refreshStats();
     this.infoRefreshTimer = window.setInterval(() => {
       if (!this.currentRoom) {
         this.refreshServerInfo();
@@ -124,6 +164,9 @@ class MiniCSApp {
       onRefreshRooms: () => {
         this.net.listRooms();
         this.refreshServerInfo();
+      },
+      onRefreshStats: () => {
+        this.refreshStats();
       },
       onCreateRoom: (params) => {
         this.audio.unlock();
@@ -148,9 +191,21 @@ class MiniCSApp {
         this.exitRoomToLobby();
       },
       onSelectLoadout: (loadout) => {
-        if (this.currentRoom && this.net.isConnected()) {
+        if (
+          this.currentRoom &&
+          this.currentRoom.mode !== 'defuse' &&
+          this.currentRoom.mode !== 'gungame' &&
+          this.net.isConnected()
+        ) {
           this.net.selectLoadout(loadout);
           this.ui.showToast('装备配置已更新（保护期内或下次复活生效）', 'info', 2000);
+        }
+      },
+      onBuyItem: (item) => {
+        this.audio.unlock();
+        if (this.currentRoom && this.net.isConnected()) {
+          this.net.buyItem(item);
+          this.audio.playBuy();
         }
       },
       onSelectTeam: (team) => {
@@ -160,6 +215,32 @@ class MiniCSApp {
           this.net.selectTeam(team);
           this.ui.closePauseMenu();
           this.syncOverlayState();
+        }
+      },
+      onKickPlayer: (targetId) => {
+        if (this.currentRoom && this.net.isConnected()) {
+          this.net.kickPlayer(targetId);
+        }
+      },
+      onUpdateRoomSettings: (settings) => {
+        if (this.currentRoom && this.net.isConnected()) {
+          this.net.updateRoomSettings(settings);
+          this.ui.closePauseMenu();
+          this.syncOverlayState();
+          this.ui.showToast('房间设置已更新', 'info', 2000);
+        }
+      },
+      onSendRadio: (code) => {
+        this.audio.unlock();
+        if (this.currentRoom && this.net.isConnected()) {
+          this.net.sendRadio(code);
+        }
+        this.controls.setRadioMenuOpen(this.ui.isRadioMenuOpen());
+      },
+      onSpectateTarget: (target) => {
+        this.clearKillcam();
+        if (this.currentRoom && this.net.isConnected()) {
+          this.net.spectateTarget(target);
         }
       },
       onSendChat: (text) => {
@@ -181,6 +262,20 @@ class MiniCSApp {
       },
       onMuteChange: (muted) => {
         this.audio.setMuted(muted);
+      },
+      onGyroChange: (enabled, sensitivity) => {
+        this.gyro.setSensitivity(sensitivity);
+        if (enabled) {
+          if (!this.gyro.isEnabled()) {
+            void this.gyro.enable().then((ok) => {
+              if (!ok && !this.disposed) {
+                this.ui.showToast('当前设备不支持陀螺仪或未授予传感器权限', 'warning', 2800);
+              }
+            });
+          }
+        } else if (this.gyro.isEnabled()) {
+          this.gyro.disable();
+        }
       },
       onRestartMatch: () => {
         if (this.currentRoom && this.net.isConnected()) {
@@ -224,8 +319,17 @@ class MiniCSApp {
         this.audio.unlock();
         this.controls.toggleTouchScope();
       },
+      onTouchUseChange: (using) => {
+        if (using) this.audio.unlock();
+        this.controls.setTouchUse(using);
+      },
+      onTouchInspect: () => {
+        this.audio.unlock();
+        this.controls.triggerTouchInspect();
+      },
       onSelectSlot: (slot) => {
         this.audio.unlock();
+        this.sprayShotIndex = 0;
         this.controls.triggerTouchSlot(slot);
       },
     });
@@ -240,6 +344,9 @@ class MiniCSApp {
           if (this.ui.isPauseMenuOpen()) {
             this.ui.closePauseMenu();
           }
+          if (this.ui.isBuyMenuOpen()) {
+            this.ui.closeBuyMenu();
+          }
           if (this.ui.isChatInputOpen()) {
             this.ui.closeChatInput();
           }
@@ -249,8 +356,7 @@ class MiniCSApp {
             !this.suppressAutoPauseOnUnlock &&
             !this.controls.isTouchMode() &&
             this.currentRoom !== null &&
-            !this.ui.isLobbyVisible() &&
-            !this.ui.isChatInputOpen() &&
+            !this.ui.isAnyOverlayOpen() &&
             this.latestMatch?.phase !== 'ended';
           this.suppressAutoPauseOnUnlock = false;
           if (shouldOpenPause) {
@@ -264,6 +370,31 @@ class MiniCSApp {
       },
       onToggleLoadout: () => {
         if (!this.currentRoom || this.latestMatch?.phase === 'ended') return;
+        const localSnap = this.getLocalSnapshot();
+
+        if (this.currentRoom.mode === 'defuse') {
+          if (this.ui.isBuyMenuOpen()) {
+            this.ui.closeBuyMenu();
+            this.syncOverlayState();
+            return;
+          }
+          if (this.ui.isPauseMenuOpen()) {
+            this.ui.closePauseMenu();
+          }
+          if (!localSnap || localSnap.team === 'spec' || !localSnap.alive) {
+            this.ui.showToast('存活状态下才可打开购买商店', 'warning', 2000);
+            return;
+          }
+          if ((this.latestMatch?.buyTimeRemainingSec ?? 0) <= 0) {
+            this.ui.showToast('本回合购买期已结束', 'warning', 2000);
+            return;
+          }
+          this.suppressAutoPauseOnUnlock = true;
+          this.ui.openBuyMenu();
+          this.syncOverlayState();
+          return;
+        }
+
         if (this.ui.isPauseMenuOpen()) {
           this.ui.closePauseMenu();
           this.syncOverlayState();
@@ -279,10 +410,47 @@ class MiniCSApp {
         this.ui.openChatInput();
         this.syncOverlayState();
       },
+      onRadioToggle: () => {
+        if (!this.currentRoom || this.latestMatch?.phase === 'ended') return;
+        this.ui.toggleRadioMenu();
+        this.controls.setRadioMenuOpen(this.ui.isRadioMenuOpen());
+      },
+      onRadioShortcut: (index) => {
+        this.ui.selectRadioByIndex(index);
+        this.controls.setRadioMenuOpen(this.ui.isRadioMenuOpen());
+      },
+      onSpectateStep: (dir) => {
+        this.clearKillcam();
+        if (this.currentRoom && this.net.isConnected()) {
+          this.net.spectateTarget(dir);
+        }
+      },
+      onInspectTriggered: () => {
+        this.lastLocalInspectMs = performance.now();
+        this.scene.triggerInspect();
+      },
+      onSlotSelected: () => {
+        this.sprayShotIndex = 0;
+      },
       onEscape: () => {
+        if (this.ui.isTouchLayoutEditorOpen()) {
+          this.ui.closeTouchLayoutEditor();
+          this.syncOverlayState();
+          return;
+        }
         if (this.ui.isChatInputOpen()) {
           this.ui.closeChatInput();
           this.syncOverlayState();
+          return;
+        }
+        if (this.ui.isBuyMenuOpen()) {
+          this.ui.closeBuyMenu();
+          this.syncOverlayState();
+          return;
+        }
+        if (this.ui.isRadioMenuOpen()) {
+          this.ui.closeRadioMenu();
+          this.controls.setRadioMenuOpen(false);
           return;
         }
         if (this.ui.isPauseMenuOpen()) {
@@ -314,6 +482,7 @@ class MiniCSApp {
         }
         this.net.listRooms();
         this.refreshServerInfo();
+        this.refreshStats();
       },
       onDisconnect: () => {
         this.ui.setConnected(false, '连接断开，正在重连...');
@@ -336,16 +505,21 @@ class MiniCSApp {
         this.enterRoom(room, selfId);
       },
       onRoomUpdated: (room) => {
+        const modeChanged = this.currentRoom !== null && this.currentRoom.mode !== room.mode;
         this.currentRoom = room;
-        this.ensureMapLoaded(room.mapId);
+        this.ensureMapLoaded(room.mapId, true);
+        if (modeChanged && room.mode !== 'defuse' && this.ui.isBuyMenuOpen()) {
+          this.ui.closeBuyMenu();
+        }
         this.ui.setRoomDetail(room, this.selfId ?? undefined);
+        this.syncOverlayState();
       },
       onRoomLeft: () => {
         this.exitRoomToLobby();
       },
       onMatchState: (match) => {
         this.latestMatch = match;
-        this.ensureMapLoaded(match.mapId);
+        this.ensureMapLoaded(match.mapId, true);
         if (match.phase === 'ended') {
           this.showMatchEndOverlay(match);
         } else if (match.phase === 'playing' && this.matchEndedShown) {
@@ -377,8 +551,30 @@ class MiniCSApp {
     }
   }
 
-  private ensureMapLoaded(mapId: MapId): void {
+  private async refreshStats(): Promise<void> {
+    try {
+      const stats = await this.net.fetchStats(50);
+      if (!this.disposed) {
+        this.ui.updateStats(stats);
+      }
+    } catch {
+      // Ignore transient stats fetch errors
+    }
+  }
+
+  private ensureMapLoaded(mapId: MapId, clearOnSwitch = false): void {
     if (this.loadedMapId === mapId && this.currentMap) return;
+    if (clearOnSwitch && this.loadedMapId !== null) {
+      this.scene.clearMatchEntities();
+      this.net.predictor.clear();
+      this.net.interpolator.clear();
+      this.controls.resetTouchInputs();
+      this.ui.resetMatchUI();
+      this.clearKillcam();
+      this.sprayShotIndex = 0;
+      this.recoilBloom = 0;
+      this.nextC4BeepMs = 0;
+    }
     const map = getMap(mapId);
     this.currentMap = map;
     this.loadedMapId = mapId;
@@ -392,23 +588,31 @@ class MiniCSApp {
     this.latestMatch = null;
     this.prevAlive = false;
     this.wasReloading = false;
+    this.wasPlanting = false;
+    this.wasDefusing = false;
     this.recoilBloom = 0;
+    this.sprayShotIndex = 0;
     this.footstepDistAccum = 0;
+    this.nextC4BeepMs = 0;
     this.spawnProtectUntilMs = performance.now() + SPAWN_PROTECTION_UI_MS;
     this.matchEndedShown = false;
+    this.clearKillcam();
     this.clearPendingFlashPop();
 
-    this.ensureMapLoaded(room.mapId);
+    this.ensureMapLoaded(room.mapId, false);
     this.scene.clearMatchEntities();
     this.net.predictor.clear();
     this.net.interpolator.clear();
 
     this.controls.resetSequence();
     this.controls.setScoped(false);
+    this.controls.setSpectating(false);
+    this.controls.setRadioMenuOpen(false);
     this.controls.resetTouchInputs();
     this.controls.setTouchMode(this.ui.isTouchMode());
     this.controls.setGameplayActive(true);
     this.controls.setUiOverlayOpen(false);
+    this.gyro.resetAnchor();
 
     this.ui.resetMatchUI();
     this.ui.setTouchCrouchState(false);
@@ -416,8 +620,10 @@ class MiniCSApp {
     this.ui.showGame();
     this.ui.setPointerLocked(this.controls.isPointerLocked());
 
-    // Push lobby-selected loadout immediately on join
-    this.net.selectLoadout(this.ui.getLoadout());
+    // Push lobby-selected loadout on join only for modes that allow free loadout selection
+    if (room.mode !== 'defuse' && room.mode !== 'gungame') {
+      this.net.selectLoadout(this.ui.getLoadout());
+    }
     const joinHint = this.ui.isTouchMode()
       ? `已进入「${room.name}」，横屏双指/多指触控已就绪`
       : `已进入「${room.name}」，点击画面锁定鼠标开战`;
@@ -426,14 +632,19 @@ class MiniCSApp {
 
   private exitRoomToLobby(): void {
     this.clearPendingFlashPop();
+    this.clearKillcam();
     this.currentRoom = null;
     this.latestSnapshot = null;
     this.latestMatch = null;
     this.prevAlive = false;
     this.wasReloading = false;
+    this.wasPlanting = false;
+    this.wasDefusing = false;
     this.recoilBloom = 0;
+    this.sprayShotIndex = 0;
     this.footstepDistAccum = 0;
     this.spawnProtectUntilMs = 0;
+    this.nextC4BeepMs = 0;
     this.matchEndedShown = false;
 
     this.net.predictor.clear();
@@ -441,9 +652,12 @@ class MiniCSApp {
     this.scene.clearMatchEntities();
 
     this.controls.setScoped(false);
+    this.controls.setSpectating(false);
+    this.controls.setRadioMenuOpen(false);
     this.controls.resetTouchInputs();
     this.controls.setGameplayActive(false);
     this.controls.setUiOverlayOpen(false);
+    this.gyro.resetAnchor();
 
     this.ui.resetTouchInputs();
     this.ui.setTouchCrouchState(false);
@@ -454,25 +668,29 @@ class MiniCSApp {
       this.net.listRooms();
     }
     this.refreshServerInfo();
+    this.refreshStats();
   }
 
   private syncOverlayState(): void {
     const overlayOpen =
       this.currentRoom === null ||
-      this.ui.isLobbyVisible() ||
-      this.ui.isPauseMenuOpen() ||
-      this.ui.isChatInputOpen() ||
+      this.ui.isAnyOverlayOpen() ||
       this.latestMatch?.phase === 'ended';
     this.controls.setUiOverlayOpen(overlayOpen);
+    this.controls.setRadioMenuOpen(this.ui.isRadioMenuOpen());
   }
 
   private tryLockPointer(): void {
     if (this.controls.isTouchMode() || this.ui.isTouchMode()) return;
-    if (!this.currentRoom || this.ui.isLobbyVisible()) return;
-    if (this.ui.isPauseMenuOpen() || this.ui.isChatInputOpen()) return;
+    if (!this.currentRoom || this.ui.isAnyOverlayOpen()) return;
     if (this.latestMatch?.phase === 'ended') return;
     this.syncOverlayState();
     this.controls.requestPointerLock();
+  }
+
+  private clearKillcam(): void {
+    this.killcamUntilMs = 0;
+    this.killcamAttackerPos = null;
   }
 
   private getLocalSnapshot(): PlayerSnapshot | null {
@@ -486,6 +704,14 @@ class MiniCSApp {
       const pos = this.net.predictor.getRenderPosition();
       const crouched = this.net.predictor.getState().crouched;
       return getEyePosition(pos, crouched);
+    }
+    if (localSnap?.spectatingTargetId) {
+      const target = this.latestSnapshot?.players.find(
+        (p) => p.id === localSnap.spectatingTargetId,
+      );
+      if (target) {
+        return getEyePosition({ x: target.x, y: target.y, z: target.z }, target.crouched);
+      }
     }
     if (localSnap) {
       return getEyePosition(
@@ -501,7 +727,7 @@ class MiniCSApp {
 
     this.latestSnapshot = msg;
     this.latestMatch = msg.match;
-    this.ensureMapLoaded(msg.match.mapId);
+    this.ensureMapLoaded(msg.match.mapId, true);
 
     if (msg.match.phase === 'ended' && !this.matchEndedShown) {
       this.showMatchEndOverlay(msg.match);
@@ -511,8 +737,38 @@ class MiniCSApp {
       this.syncOverlayState();
     }
 
+    // Close buy menu automatically once defuse buy phase ends
+    if (
+      this.ui.isBuyMenuOpen() &&
+      (msg.match.mode !== 'defuse' || msg.match.buyTimeRemainingSec <= 0)
+    ) {
+      this.ui.closeBuyMenu();
+      this.syncOverlayState();
+    }
+
+    // Play subtle C4 plant / defuse start cues on local action rising edges
+    const bomb = msg.bomb;
+    const isPlantingNow = Boolean(
+      bomb && bomb.planterId === this.selfId && bomb.plantProgress > 0,
+    );
+    const isDefusingNow = Boolean(
+      bomb && bomb.defuserId === this.selfId && bomb.defuseProgress > 0,
+    );
+    if (isPlantingNow && !this.wasPlanting) {
+      this.audio.playC4Plant();
+    }
+    if (isDefusingNow && !this.wasDefusing) {
+      this.audio.playC4Defuse();
+    }
+    this.wasPlanting = isPlantingNow;
+    this.wasDefusing = isDefusingNow;
+
     const localSnap = this.getLocalSnapshot();
     if (!localSnap || !this.currentMap) return;
+
+    const isSpectating =
+      localSnap.team === 'spec' || (!localSnap.alive && localSnap.spectatingTargetId !== null);
+    this.controls.setSpectating(isSpectating);
 
     // Reset predictor and face spawn yaw on first spawn or death -> alive respawn
     if (!this.net.predictor.isInitialized() || (!this.prevAlive && localSnap.alive)) {
@@ -521,15 +777,18 @@ class MiniCSApp {
       this.controls.setScoped(false);
       this.controls.setTouchCrouch(false);
       this.recoilBloom = 0;
-      if (localSnap.alive) {
+      this.sprayShotIndex = 0;
+      this.clearKillcam();
+      if (localSnap.alive && this.currentRoom.mode !== 'defuse') {
         this.spawnProtectUntilMs = performance.now() + SPAWN_PROTECTION_UI_MS;
       }
-    } else {
+    } else if (localSnap.team !== 'spec') {
       this.net.predictor.reconcile(localSnap, this.currentMap);
     }
 
     // Reload rising edge sound
     if (!this.wasReloading && localSnap.reloading) {
+      this.sprayShotIndex = 0;
       this.audio.playReload(localSnap.weaponId);
     }
 
@@ -548,6 +807,9 @@ class MiniCSApp {
       if (this.prevAlive) {
         this.controls.resetTouchInputs();
         this.ui.resetTouchInputs();
+        if (this.ui.isBuyMenuOpen()) {
+          this.ui.closeBuyMenu();
+        }
       }
     }
 
@@ -589,17 +851,30 @@ class MiniCSApp {
 
           const w = WEAPONS[event.weaponId];
           if (w.kind === 'hitscan') {
-            this.recoilBloom = Math.min(0.085, this.recoilBloom + w.recoilPitch * 0.75);
-            const yawKick = (Math.random() - 0.5) * 2 * w.recoilYaw * 0.55;
-            this.controls.applyRecoil(w.recoilPitch * 0.6, yawKick);
+            const nowMs = performance.now();
+            if (nowMs - this.lastShotTimeMs > SPRAY_RESET_MS) {
+              this.sprayShotIndex = 0;
+            }
+            const step = getSprayStepDelta(event.weaponId, this.sprayShotIndex);
+            this.sprayShotIndex += 1;
+            this.lastShotTimeMs = nowMs;
+
+            this.recoilBloom = Math.min(0.085, this.recoilBloom + w.recoilPitch * 0.72);
+            const pitchKick =
+              step.pitchOffsetRad !== 0 ? step.pitchOffsetRad * 0.85 : w.recoilPitch * 0.28;
+            const yawKick = step.yawOffsetRad * 0.85;
+            this.controls.applyRecoilKick(pitchKick, yawKick);
+
             const shake =
               event.weaponId === 'awp'
                 ? 0.42
-                : event.weaponId === 'deagle'
-                  ? 0.24
-                  : event.weaponId === 'ak47'
-                    ? 0.12
-                    : 0.08;
+                : event.weaponId === 'nova' || event.weaponId === 'xm1014'
+                  ? 0.32
+                  : event.weaponId === 'deagle'
+                    ? 0.24
+                    : event.weaponId === 'ak47'
+                      ? 0.12
+                      : 0.08;
             this.scene.addScreenShake(shake);
             if (w.canScope) {
               this.controls.setScoped(false);
@@ -611,9 +886,14 @@ class MiniCSApp {
           const shooterSnap = this.latestSnapshot?.players.find(
             (p) => p.id === event.shooterId,
           );
+          const isTeamMode =
+            this.currentRoom.mode === 'tdm' || this.currentRoom.mode === 'defuse';
           const isEnemy =
-            this.currentRoom.mode === 'ffa' ||
-            (shooterSnap && localSnap && shooterSnap.team !== localSnap.team);
+            !isTeamMode ||
+            (shooterSnap &&
+              localSnap &&
+              localSnap.team !== 'spec' &&
+              shooterSnap.team !== localSnap.team);
           if (isEnemy && event.weaponId !== 'knife') {
             this.ui.addRadarPing(event.origin, event.shooterId);
           }
@@ -646,12 +926,23 @@ class MiniCSApp {
         this.ui.pushKill(event);
         if (event.killerId === this.selfId && event.victimId !== this.selfId) {
           this.audio.playKill(event.headshot);
+          if (event.killerStreak >= 2) {
+            this.ui.showMultiKill(event.killerStreak);
+            this.audio.playMultiKill(event.killerStreak);
+          }
         }
         if (event.victimId === this.selfId) {
           this.controls.setScoped(false);
           this.controls.resetTouchInputs();
           this.ui.resetTouchInputs();
+          this.sprayShotIndex = 0;
           this.spawnProtectUntilMs = 0;
+          if (event.killerId !== this.selfId && event.attackerPos) {
+            this.killcamAttackerPos = { ...event.attackerPos };
+            this.killcamUntilMs = performance.now() + KILLCAM_DURATION_MS;
+            this.killcamYaw = this.controls.getYaw();
+            this.killcamPitch = this.controls.getPitch();
+          }
         }
         break;
       }
@@ -662,7 +953,11 @@ class MiniCSApp {
           this.controls.setScoped(false);
           this.controls.setTouchCrouch(false);
           this.recoilBloom = 0;
-          this.spawnProtectUntilMs = performance.now() + SPAWN_PROTECTION_UI_MS;
+          this.sprayShotIndex = 0;
+          this.clearKillcam();
+          if (this.currentRoom.mode !== 'defuse') {
+            this.spawnProtectUntilMs = performance.now() + SPAWN_PROTECTION_UI_MS;
+          }
         }
         break;
       }
@@ -685,6 +980,10 @@ class MiniCSApp {
       }
 
       case 'grenade_explode': {
+        if (event.grenadeKind === 'smoke') {
+          this.audio.playSmokeDeploy(distance3D(listenerPos, event.point));
+          break;
+        }
         this.scene.spawnExplosion(event.point, event.grenadeKind);
         const dist = distance3D(listenerPos, event.point);
         if (event.grenadeKind === 'he') {
@@ -703,6 +1002,12 @@ class MiniCSApp {
         break;
       }
 
+      case 'smoke_deploy': {
+        const dist = distance3D(listenerPos, event.point);
+        this.audio.playSmokeDeploy(dist);
+        break;
+      }
+
       case 'flash_blind': {
         if (event.victimId === this.selfId) {
           this.clearPendingFlashPop();
@@ -712,10 +1017,116 @@ class MiniCSApp {
         break;
       }
 
+      case 'bomb_planted': {
+        this.nextC4BeepMs = 0;
+        this.audio.playC4Plant();
+        this.ui.showToast(
+          `C4 已安放在 ${event.site} 包点！(${Math.round(event.fuseSec)}s)`,
+          'warning',
+          3200,
+        );
+        break;
+      }
+
+      case 'bomb_defused': {
+        this.nextC4BeepMs = 0;
+        this.audio.playC4Defuse();
+        this.ui.showToast(
+          `${event.defuserName} 成功拆除 ${event.site} 点 C4！`,
+          'success',
+          3200,
+        );
+        break;
+      }
+
+      case 'bomb_exploded': {
+        this.nextC4BeepMs = 0;
+        this.scene.spawnC4Explosion(event.point);
+        const dist = distance3D(listenerPos, event.point);
+        this.audio.playC4Explode(dist);
+        this.scene.addScreenShake(clamp((1 - dist / 40) * 1.35, 0.25, 1.35));
+        this.ui.showToast(`${event.site} 包点 C4 已引爆！`, 'error', 3200);
+        break;
+      }
+
+      case 'bomb_dropped': {
+        if (event.dropperId === this.selfId || localSnap?.team === 't') {
+          this.ui.showToast('C4 炸药包已掉落！', 'warning', 2200);
+        }
+        break;
+      }
+
+      case 'bomb_picked_up': {
+        if (event.carrierId === this.selfId) {
+          this.ui.showToast('你拾取了 C4 炸药包！', 'info', 2200);
+        }
+        break;
+      }
+
+      case 'round_start': {
+        this.scene.clearMatchEntities();
+        this.controls.setScoped(false);
+        this.controls.setTouchCrouch(false);
+        this.sprayShotIndex = 0;
+        this.recoilBloom = 0;
+        this.nextC4BeepMs = 0;
+        this.clearKillcam();
+        this.ui.closeBuyMenu();
+        this.syncOverlayState();
+        this.ui.showToast(
+          `第 ${event.roundNumber} 回合开始（按 B 打开商店，购买期 ${Math.round(event.buyTimeSec)}s）`,
+          'info',
+          2600,
+        );
+        break;
+      }
+
+      case 'round_end': {
+        this.ui.closeBuyMenu();
+        this.syncOverlayState();
+        this.ui.showRoundBanner(event.winner, event.reason, event.roundNumber);
+        break;
+      }
+
+      case 'radio': {
+        // hud.pushRadioMessage already adds the radar beacon for this radio event
+        this.ui.pushRadioMessage(event);
+        this.audio.playRadio();
+        break;
+      }
+
+      case 'gun_game_level_up': {
+        if (event.playerId === this.selfId) {
+          this.audio.playLevelUp();
+          this.sprayShotIndex = 0;
+          const nextName = WEAPONS[event.weaponId]?.name ?? event.weaponId;
+          this.ui.showToast(
+            `军备升级 Lv.${event.level}/${event.maxLevel} → ${nextName}`,
+            'success',
+            2400,
+          );
+        }
+        break;
+      }
+
+      case 'inspect': {
+        if (
+          event.playerId === this.selfId &&
+          performance.now() - this.lastLocalInspectMs > 300
+        ) {
+          this.scene.triggerInspect();
+        }
+        break;
+      }
+
       case 'match_start': {
-        this.ensureMapLoaded(event.mapId);
+        this.ensureMapLoaded(event.mapId, false);
         this.scene.clearMatchEntities();
         this.matchEndedShown = false;
+        this.sprayShotIndex = 0;
+        this.recoilBloom = 0;
+        this.nextC4BeepMs = 0;
+        this.clearKillcam();
         this.ui.resetMatchUI();
         this.syncOverlayState();
         this.ui.showToast('新对局开始！', 'info', 2200);
@@ -727,13 +1138,20 @@ class MiniCSApp {
           phase: 'ended',
           mode: this.currentRoom.mode,
           mapId: this.currentRoom.mapId,
+          weaponPreset: this.latestMatch?.weaponPreset ?? this.currentRoom.weaponPreset,
           timeRemainingSec: 0,
           scoreLimit: this.currentRoom.scoreLimit,
+          roundNumber: this.latestMatch?.roundNumber ?? 1,
+          maxRounds: this.latestMatch?.maxRounds ?? 1,
+          roundPhase: 'round_end',
+          roundTimerSec: 0,
+          buyTimeRemainingSec: 0,
           scores: this.latestMatch?.scores ?? { ct: 0, t: 0 },
           winner: event.winner,
           winnerPlayerId: event.winnerPlayerId,
           winnerPlayerName: event.winnerPlayerName,
         });
+        this.refreshStats();
         break;
       }
     }
@@ -770,12 +1188,11 @@ class MiniCSApp {
 
     const packet = this.controls.sampleInput(FIXED_SIM_DT);
     const isPlaying = this.latestMatch?.phase === 'playing';
-    const isAlive = Boolean(localSnap?.alive);
+    const isAlive = Boolean(localSnap?.alive && localSnap.team !== 'spec');
     const canAct = isPlaying && isAlive;
 
     if (!canAct) {
-      // Send neutral input when dead / menu / lobby-phase so server keeps state clean
-      if (isPlaying) {
+      if (isPlaying && localSnap && localSnap.team !== 'spec') {
         this.net.sendInput({
           ...packet,
           forward: 0,
@@ -787,6 +1204,8 @@ class MiniCSApp {
           scope: false,
           reload: false,
           switchSlot: 0,
+          use: false,
+          inspect: false,
         });
       }
       return;
@@ -836,7 +1255,10 @@ class MiniCSApp {
 
       // Fixed 60Hz input sampling, prediction & network dispatch
       if (this.currentRoom && this.currentMap) {
-        this.simAccumulator = Math.min(this.simAccumulator + dt, FIXED_SIM_DT * MAX_SIM_STEPS_PER_FRAME);
+        this.simAccumulator = Math.min(
+          this.simAccumulator + dt,
+          FIXED_SIM_DT * MAX_SIM_STEPS_PER_FRAME,
+        );
         let steps = 0;
         while (this.simAccumulator >= FIXED_SIM_DT && steps < MAX_SIM_STEPS_PER_FRAME) {
           this.stepFixedSimulation(localSnap);
@@ -861,30 +1283,83 @@ class MiniCSApp {
     this.net.predictor.decayRenderError(dt);
     this.recoilBloom = Math.max(0, this.recoilBloom - dt * 0.14);
 
-    let localPos: Vec3 = { x: 0, y: 0, z: 0 };
-    let localYaw = this.controls.getYaw();
-    let localPitch = this.controls.getPitch();
+    const remotePlayers = this.net.getRemotePlayers(nowMs);
+    const grenades = this.net.getInterpolatedGrenades(nowMs);
+    const smokes = this.net.getLatestSmokes();
+    const bomb = this.net.getLatestBomb();
+
+    let camPos: Vec3 = { x: 0, y: 0, z: 0 };
+    let camYaw = this.controls.getYaw();
+    let camPitch = this.controls.getPitch();
     let crouched = false;
     let onGround = true;
     let horizSpeed = 0;
+    let activeSpectateTargetId: string | null = null;
+    let cameraScoped = false;
+    let cameraScopeFov = 25;
 
-    if (this.net.predictor.isInitialized() && localSnap?.alive) {
-      localPos = this.net.predictor.getRenderPosition();
+    const isAliveLocal = Boolean(localSnap?.alive && localSnap.team !== 'spec');
+
+    if (isAliveLocal && this.net.predictor.isInitialized()) {
+      camPos = this.net.predictor.getRenderPosition();
       const st = this.net.predictor.getState();
       crouched = st.crouched;
       onGround = st.onGround;
       horizSpeed = Math.hypot(st.vx, st.vz);
+    } else if (
+      localSnap &&
+      !isAliveLocal &&
+      this.killcamAttackerPos &&
+      nowMs < this.killcamUntilMs
+    ) {
+      // Brief killcam smoothly turns toward attacker position
+      camPos = { x: localSnap.x, y: localSnap.y, z: localSnap.z };
+      crouched = true;
+      const dx = this.killcamAttackerPos.x - camPos.x;
+      const dz = this.killcamAttackerPos.z - camPos.z;
+      const dy = this.killcamAttackerPos.y + 1.4 - (camPos.y + 1.0);
+      const targetYaw = Math.atan2(-dx, -dz);
+      const targetPitch = clamp(Math.atan2(dy, Math.max(0.1, Math.hypot(dx, dz))), -1.1, 1.1);
+      const blend = 1 - Math.exp(-9 * dt);
+      this.killcamYaw = lerpAngle(this.killcamYaw, targetYaw, blend);
+      this.killcamPitch = this.killcamPitch + (targetPitch - this.killcamPitch) * blend;
+      camYaw = this.killcamYaw;
+      camPitch = this.killcamPitch;
+    } else if (localSnap && !isAliveLocal && localSnap.spectatingTargetId) {
+      // Smooth first-person spectating camera following living target
+      const interpTarget = remotePlayers.find((p) => p.id === localSnap.spectatingTargetId);
+      const snapTarget = this.latestSnapshot?.players.find(
+        (p) => p.id === localSnap.spectatingTargetId,
+      );
+      const target = interpTarget ?? snapTarget ?? null;
+      if (target) {
+        activeSpectateTargetId = target.id;
+        camPos = { x: target.x, y: target.y, z: target.z };
+        camYaw = target.yaw;
+        camPitch = target.pitch;
+        crouched = target.crouched;
+        cameraScoped = Boolean(target.alive && target.scoped);
+        cameraScopeFov = WEAPONS[target.weaponId]?.scopeFov ?? 25;
+      } else {
+        camPos = { x: 0, y: 7.5, z: 12 };
+        camYaw = 0;
+        camPitch = -0.45;
+      }
+    } else if (localSnap && localSnap.team === 'spec') {
+      // Overview camera when spectating with no active living players
+      camPos = { x: 0, y: 7.5, z: 12 };
+      camYaw = 0;
+      camPitch = -0.45;
     } else if (localSnap) {
-      localPos = { x: localSnap.x, y: localSnap.y, z: localSnap.z };
-      localYaw = localSnap.yaw;
-      localPitch = localSnap.pitch;
+      camPos = { x: localSnap.x, y: localSnap.y, z: localSnap.z };
+      camYaw = localSnap.yaw;
+      camPitch = localSnap.pitch;
       crouched = localSnap.crouched;
       onGround = localSnap.onGround;
-      horizSpeed = 0;
     }
 
     // Footstep sound when running on ground (silent while walking/crouching/scoped)
-    if (localSnap?.alive && onGround && !crouched && horizSpeed > 3.55) {
+    if (isAliveLocal && onGround && !crouched && horizSpeed > 3.55) {
       this.footstepDistAccum += horizSpeed * dt;
       if (this.footstepDistAccum >= FOOTSTEP_DISTANCE_M) {
         this.footstepDistAccum -= FOOTSTEP_DISTANCE_M;
@@ -894,14 +1369,32 @@ class MiniCSApp {
       this.footstepDistAccum = Math.min(this.footstepDistAccum, FOOTSTEP_DISTANCE_M * 0.65);
     }
 
+    // Accelerating C4 beep when bomb is planted
+    if (bomb && bomb.state === 'planted') {
+      const urgency = clamp(1 - bomb.fuseRemainingSec / BOMB_FUSE_TIME_SEC, 0, 1);
+      const beepIntervalMs = 1000 - urgency * 860;
+      if (nowMs >= this.nextC4BeepMs) {
+        this.nextC4BeepMs = nowMs + beepIntervalMs;
+        const listenerEye = getEyePosition(camPos, crouched);
+        const dist = distance3D(listenerEye, { x: bomb.x, y: bomb.y, z: bomb.z });
+        this.audio.playC4Beep(dist, urgency);
+      }
+    } else {
+      this.nextC4BeepMs = 0;
+    }
+
     const activeWeaponId = localSnap?.weaponId ?? this.ui.getLoadout().primary;
     const weaponDef = WEAPONS[activeWeaponId];
     const isScoped = Boolean(
-      localSnap?.alive &&
+      isAliveLocal &&
         this.controls.isScoped() &&
         weaponDef.canScope &&
-        !localSnap.reloading,
+        !localSnap?.reloading,
     );
+    if (isAliveLocal) {
+      cameraScoped = isScoped;
+      cameraScopeFov = weaponDef.scopeFov;
+    }
 
     // Dynamic crosshair spread estimate
     let spread = weaponDef.baseSpread + this.recoilBloom;
@@ -923,51 +1416,55 @@ class MiniCSApp {
       ? clamp(1 - localSnap.reloadRemainingSec / reloadDuration, 0, 1)
       : 0;
 
-    // Update 3D camera, viewmodel, remote players, grenades & render
+    // Update 3D camera, viewmodel, remote players (hide first-person spectated head), grenades, smokes, bomb & render
     this.scene.updateLocalCamera(
-      localPos,
-      localYaw,
-      localPitch,
+      camPos,
+      camYaw,
+      camPitch,
       crouched,
-      isScoped,
-      weaponDef.scopeFov,
+      cameraScoped,
+      cameraScopeFov,
       dt,
     );
 
     this.scene.updateViewmodel(
       activeWeaponId,
-      localSnap?.team ?? 'ct',
+      localSnap?.team === 't' ? 't' : localSnap?.team === 'ffa' ? 'ffa' : 'ct',
       horizSpeed,
       onGround,
       isScoped,
       Boolean(localSnap?.reloading),
       reloadProgress,
-      Boolean(localSnap?.alive),
+      isAliveLocal,
       dt,
     );
 
-    const remotePlayers = this.net.getRemotePlayers(nowMs);
+    const visibleRemotePlayers = activeSpectateTargetId
+      ? remotePlayers.filter((p) => p.id !== activeSpectateTargetId)
+      : remotePlayers;
+
     this.scene.syncRemotePlayers(
-      remotePlayers,
+      visibleRemotePlayers,
       localSnap?.team ?? 'ffa',
       this.currentRoom.mode,
       dt,
     );
-
-    const grenades = this.net.getInterpolatedGrenades(nowMs);
     this.scene.syncGrenades(grenades);
-
+    this.scene.syncSmokes(smokes);
+    this.scene.syncBomb(bomb);
     this.scene.render(dt);
 
-    // Update HUD & live scoreboard (keep HUD scope synchronized with local camera/viewmodel without snapshot lag)
-    const spawnProtected = Boolean(localSnap?.alive && nowMs < this.spawnProtectUntilMs);
+    // Update HUD & live scoreboard (keep HUD scope synced with local camera/viewmodel without lag)
+    const spawnProtected = Boolean(isAliveLocal && nowMs < this.spawnProtectUntilMs);
     const hudLocalPlayer = localSnap ? { ...localSnap, scoped: isScoped } : null;
     this.ui.updateHud({
       match: this.latestMatch,
       localPlayer: hudLocalPlayer,
       players: this.latestSnapshot?.players ?? [],
-      localPos,
-      localYaw,
+      bomb,
+      smokes,
+      localPos: camPos,
+      localYaw: camYaw,
       spread,
       loadout: this.ui.getLoadout(),
       spawnProtected,
@@ -997,6 +1494,7 @@ class MiniCSApp {
     window.removeEventListener('keydown', this.onFirstGesture);
     window.removeEventListener('beforeunload', this.onBeforeUnload);
 
+    this.gyro.dispose();
     this.net.dispose();
     this.controls.dispose();
     this.scene.dispose();
