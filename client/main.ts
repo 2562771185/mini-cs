@@ -5,6 +5,8 @@ import {
   getEyePosition,
   getMap,
   getSprayStepDelta,
+  isInBuyZone,
+  isSlotAllowedByPreset,
   type GameEvent,
   type MapDef,
   type MapId,
@@ -13,6 +15,7 @@ import {
   type RoomDetail,
   type ServerMessage,
   type Vec3,
+  type WeaponSlot,
 } from '../shared/index';
 import { AudioManager } from './audio';
 import { ControlsManager } from './controls';
@@ -87,6 +90,7 @@ class MiniCSApp {
 
   private readonly onViewportClick = (): void => {
     this.audio.unlock();
+    if (this.isLocallySpectating()) return;
     this.tryLockPointer();
   };
 
@@ -210,8 +214,22 @@ class MiniCSApp {
       },
       onSelectTeam: (team) => {
         if (this.currentRoom && this.net.isConnected()) {
+          this.clearKillcam();
+          this.sprayShotIndex = 0;
+          this.recoilBloom = 0;
           this.controls.resetTouchInputs();
           this.ui.resetTouchInputs();
+          if (team === 'spec') {
+            this.controls.setSpectating(true);
+            if (this.ui.isRadioMenuOpen()) {
+              this.ui.closeRadioMenu();
+              this.controls.setRadioMenuOpen(false);
+            }
+            if (this.controls.isPointerLocked()) {
+              this.suppressAutoPauseOnUnlock = true;
+              this.controls.exitPointerLock();
+            }
+          }
           this.net.selectTeam(team);
           this.ui.closePauseMenu();
           this.syncOverlayState();
@@ -248,6 +266,9 @@ class MiniCSApp {
         if (trimmed && this.currentRoom && this.net.isConnected()) {
           this.net.sendChat(trimmed);
         }
+        this.syncOverlayState();
+      },
+      onOverlayStateChange: () => {
         this.syncOverlayState();
       },
       onRequestPointerLock: () => {
@@ -352,6 +373,13 @@ class MiniCSApp {
           }
           this.suppressAutoPauseOnUnlock = false;
         } else {
+          if (this.ui.isRadioMenuOpen()) {
+            this.suppressAutoPauseOnUnlock = false;
+            this.ui.closeRadioMenu();
+            this.controls.setRadioMenuOpen(false);
+            this.syncOverlayState();
+            return;
+          }
           const shouldOpenPause =
             !this.suppressAutoPauseOnUnlock &&
             !this.controls.isTouchMode() &&
@@ -369,49 +397,84 @@ class MiniCSApp {
         this.ui.setScoreboardVisible(visible);
       },
       onToggleLoadout: () => {
-        if (!this.currentRoom || this.latestMatch?.phase === 'ended') return;
+        if (
+          !this.currentRoom ||
+          this.latestMatch?.phase === 'ended' ||
+          this.ui.isTouchLayoutEditorOpen() ||
+          this.ui.isChatInputOpen()
+        ) {
+          return false;
+        }
         const localSnap = this.getLocalSnapshot();
 
         if (this.currentRoom.mode === 'defuse') {
           if (this.ui.isBuyMenuOpen()) {
             this.ui.closeBuyMenu();
             this.syncOverlayState();
-            return;
+            return false;
+          }
+          if (!localSnap || localSnap.team === 'spec' || !localSnap.alive) {
+            this.ui.showToast('存活状态下才可打开购买商店', 'warning', 2000);
+            return false;
+          }
+          if ((this.latestMatch?.buyTimeRemainingSec ?? 0) <= 0) {
+            this.ui.showToast('本回合购买期已结束', 'warning', 2000);
+            return false;
+          }
+          if (this.currentMap && (localSnap.team === 'ct' || localSnap.team === 't')) {
+            const pos = this.net.predictor.isInitialized()
+              ? this.net.predictor.getState()
+              : localSnap;
+            if (!isInBuyZone(this.currentMap, localSnap.team, pos)) {
+              this.ui.showToast('请在出生点购买区内购买', 'warning', 2000);
+              return false;
+            }
           }
           if (this.ui.isPauseMenuOpen()) {
             this.ui.closePauseMenu();
           }
-          if (!localSnap || localSnap.team === 'spec' || !localSnap.alive) {
-            this.ui.showToast('存活状态下才可打开购买商店', 'warning', 2000);
-            return;
-          }
-          if ((this.latestMatch?.buyTimeRemainingSec ?? 0) <= 0) {
-            this.ui.showToast('本回合购买期已结束', 'warning', 2000);
-            return;
+          if (this.ui.isRadioMenuOpen()) {
+            this.ui.closeRadioMenu();
+            this.controls.setRadioMenuOpen(false);
           }
           this.suppressAutoPauseOnUnlock = true;
           this.ui.openBuyMenu();
           this.syncOverlayState();
-          return;
+          return true;
         }
 
         if (this.ui.isPauseMenuOpen()) {
           this.ui.closePauseMenu();
           this.syncOverlayState();
-        } else {
-          this.suppressAutoPauseOnUnlock = true;
-          this.ui.openLoadoutMenu();
-          this.syncOverlayState();
+          return false;
         }
+        if (this.ui.isRadioMenuOpen()) {
+          this.ui.closeRadioMenu();
+          this.controls.setRadioMenuOpen(false);
+        }
+        this.suppressAutoPauseOnUnlock = true;
+        this.ui.openLoadoutMenu();
+        this.syncOverlayState();
+        return true;
       },
       onOpenChat: () => {
         if (!this.currentRoom || this.latestMatch?.phase === 'ended') return;
+        if (this.ui.isRadioMenuOpen()) {
+          this.ui.closeRadioMenu();
+          this.controls.setRadioMenuOpen(false);
+        }
         this.suppressAutoPauseOnUnlock = true;
         this.ui.openChatInput();
         this.syncOverlayState();
       },
       onRadioToggle: () => {
-        if (!this.currentRoom || this.latestMatch?.phase === 'ended') return;
+        if (
+          !this.currentRoom ||
+          this.latestMatch?.phase === 'ended' ||
+          this.isLocallySpectating()
+        ) {
+          return;
+        }
         this.ui.toggleRadioMenu();
         this.controls.setRadioMenuOpen(this.ui.isRadioMenuOpen());
       },
@@ -605,6 +668,7 @@ class MiniCSApp {
     this.net.interpolator.clear();
 
     this.controls.resetSequence();
+    this.controls.setAvailableSlots([1, 2, 3, 4, 5, 6]);
     this.controls.setScoped(false);
     this.controls.setSpectating(false);
     this.controls.setRadioMenuOpen(false);
@@ -654,6 +718,7 @@ class MiniCSApp {
     this.controls.setScoped(false);
     this.controls.setSpectating(false);
     this.controls.setRadioMenuOpen(false);
+    this.controls.setAvailableSlots([1, 2, 3, 4, 5, 6]);
     this.controls.resetTouchInputs();
     this.controls.setGameplayActive(false);
     this.controls.setUiOverlayOpen(false);
@@ -684,6 +749,7 @@ class MiniCSApp {
     if (this.controls.isTouchMode() || this.ui.isTouchMode()) return;
     if (!this.currentRoom || this.ui.isAnyOverlayOpen()) return;
     if (this.latestMatch?.phase === 'ended') return;
+    if (this.isLocallySpectating()) return;
     this.syncOverlayState();
     this.controls.requestPointerLock();
   }
@@ -691,6 +757,44 @@ class MiniCSApp {
   private clearKillcam(): void {
     this.killcamUntilMs = 0;
     this.killcamAttackerPos = null;
+  }
+
+  private isLocallySpectating(): boolean {
+    if (this.controls.isSpectating()) return true;
+    const localSnap = this.getLocalSnapshot();
+    if (!localSnap) return false;
+    return (
+      localSnap.team === 'spec' ||
+      (!localSnap.alive && localSnap.spectatingTargetId !== null)
+    );
+  }
+
+  private computeAvailableSlots(localSnap: PlayerSnapshot): WeaponSlot[] {
+    const mode = this.latestMatch?.mode ?? this.currentRoom?.mode ?? 'tdm';
+    if (mode === 'gungame') {
+      return [localSnap.activeSlot];
+    }
+
+    const preset = this.latestMatch?.weaponPreset ?? this.currentRoom?.weaponPreset ?? 'all';
+    const slots: WeaponSlot[] = [];
+
+    if (mode === 'defuse') {
+      if (localSnap.hasPrimary) slots.push(1);
+      slots.push(2, 3);
+      if (localSnap.hasHe) slots.push(4);
+      if (localSnap.hasFlash) slots.push(5);
+      if (localSnap.hasSmoke) slots.push(6);
+      if (localSnap.hasC4) slots.push(7);
+      return slots;
+    }
+
+    if (isSlotAllowedByPreset(preset, 1) && localSnap.hasPrimary) slots.push(1);
+    if (isSlotAllowedByPreset(preset, 2)) slots.push(2);
+    if (isSlotAllowedByPreset(preset, 3)) slots.push(3);
+    if (isSlotAllowedByPreset(preset, 4) && localSnap.hasHe) slots.push(4);
+    if (isSlotAllowedByPreset(preset, 5) && localSnap.hasFlash) slots.push(5);
+    if (isSlotAllowedByPreset(preset, 6) && localSnap.hasSmoke) slots.push(6);
+    return slots.length > 0 ? slots : [localSnap.activeSlot];
   }
 
   private getLocalSnapshot(): PlayerSnapshot | null {
@@ -755,10 +859,10 @@ class MiniCSApp {
       bomb && bomb.defuserId === this.selfId && bomb.defuseProgress > 0,
     );
     if (isPlantingNow && !this.wasPlanting) {
-      this.audio.playC4Plant();
+      this.audio.playC4PlantStart();
     }
     if (isDefusingNow && !this.wasDefusing) {
-      this.audio.playC4Defuse();
+      this.audio.playC4DefuseStart();
     }
     this.wasPlanting = isPlantingNow;
     this.wasDefusing = isDefusingNow;
@@ -769,6 +873,10 @@ class MiniCSApp {
     const isSpectating =
       localSnap.team === 'spec' || (!localSnap.alive && localSnap.spectatingTargetId !== null);
     this.controls.setSpectating(isSpectating);
+    if (isSpectating && this.ui.isRadioMenuOpen()) {
+      this.ui.closeRadioMenu();
+      this.controls.setRadioMenuOpen(false);
+    }
 
     // Reset predictor and face spawn yaw on first spawn or death -> alive respawn
     if (!this.net.predictor.isInitialized() || (!this.prevAlive && localSnap.alive)) {
@@ -792,7 +900,8 @@ class MiniCSApp {
       this.audio.playReload(localSnap.weaponId);
     }
 
-    // Keep controller slot & scope aligned with server (ignoring stale pre-ack snapshots)
+    // Keep controller slot, available scroll slots & scope aligned with server (ignoring stale pre-ack snapshots)
+    this.controls.setAvailableSlots(this.computeAvailableSlots(localSnap));
     const weaponDef = WEAPONS[localSnap.weaponId];
     this.controls.syncWeaponState(
       localSnap.activeSlot,
@@ -826,8 +935,11 @@ class MiniCSApp {
     switch (event.kind) {
       case 'shot': {
         const isLocal = event.shooterId === this.selfId;
+        const isPrimaryPellet = (event.pelletIndex ?? 0) === 0;
         const dist = isLocal ? 0 : distance3D(listenerPos, event.origin);
-        this.audio.playShot(event.weaponId, dist);
+        if (isPrimaryPellet) {
+          this.audio.playShot(event.weaponId, dist);
+        }
 
         let hitType: ShotHitType = 'none';
         if (event.hitPlayerId) {
@@ -844,6 +956,10 @@ class MiniCSApp {
           event.weaponId,
           isLocal,
         );
+
+        if (!isPrimaryPellet) {
+          break;
+        }
 
         if (isLocal) {
           this.spawnProtectUntilMs = 0;
@@ -981,7 +1097,7 @@ class MiniCSApp {
 
       case 'grenade_explode': {
         if (event.grenadeKind === 'smoke') {
-          this.audio.playSmokeDeploy(distance3D(listenerPos, event.point));
+          // Dedicated `smoke_deploy` event plays smoke deploy audio (avoid double trigger).
           break;
         }
         this.scene.spawnExplosion(event.point, event.grenadeKind);
@@ -1065,13 +1181,18 @@ class MiniCSApp {
 
       case 'round_start': {
         this.scene.clearMatchEntities();
+        this.net.predictor.clear();
         this.controls.setScoped(false);
         this.controls.setTouchCrouch(false);
+        this.controls.setRadioMenuOpen(false);
+        this.controls.resetTouchInputs();
+        this.ui.resetTouchInputs();
         this.sprayShotIndex = 0;
         this.recoilBloom = 0;
         this.nextC4BeepMs = 0;
         this.clearKillcam();
         this.ui.closeBuyMenu();
+        this.ui.closeRadioMenu();
         this.syncOverlayState();
         this.ui.showToast(
           `第 ${event.roundNumber} 回合开始（按 B 打开商店，购买期 ${Math.round(event.buyTimeSec)}s）`,

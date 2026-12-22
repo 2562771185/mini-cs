@@ -16,7 +16,8 @@ const MAX_SENSITIVITY = 5.0;
 export interface ControlsCallbacks {
   onPointerLockChange?: (locked: boolean) => void;
   onScoreboardToggle?: (visible: boolean) => void;
-  onToggleLoadout?: () => void;
+  /** Return `true` when opening a modal menu that requires releasing inputs & exiting Pointer Lock. */
+  onToggleLoadout?: () => boolean | void;
   onOpenChat?: () => void;
   onEscape?: () => void;
   onScopeChange?: (scoped: boolean) => void;
@@ -81,6 +82,7 @@ export class ControlsManager {
 
   private activeSlot: WeaponSlot = 1;
   private previousSlot: WeaponSlot = 2;
+  private availableSlots: WeaponSlot[] = [1, 2, 3, 4, 5, 6];
   private currentWeaponCanScope = false;
   private scoped = false;
   private scopeChangeSeq = 0;
@@ -141,6 +143,16 @@ export class ControlsManager {
 
   isSpectating(): boolean {
     return this.spectating;
+  }
+
+  /** Set currently selectable weapon slots for mouse-wheel cycling (deduplicated & sorted). */
+  setAvailableSlots(slots: readonly WeaponSlot[]): void {
+    const unique = Array.from(new Set(slots)).sort((a, b) => a - b) as WeaponSlot[];
+    this.availableSlots = unique.length > 0 ? unique : [3];
+  }
+
+  getAvailableSlots(): readonly WeaponSlot[] {
+    return this.availableSlots;
   }
 
   /** Enable/disable mobile touch-control mode (allows gameplay sampling without Pointer Lock). */
@@ -571,11 +583,27 @@ export class ControlsManager {
   private readonly onWheel = (e: WheelEvent): void => {
     if (!this.gameplayActive || !this.pointerLocked || this.uiOverlayOpen || this.spectating) return;
     if (Math.abs(e.deltaY) < 4) return;
+    const slots = this.availableSlots;
+    if (slots.length <= 1) return;
     const dir = e.deltaY > 0 ? 1 : -1;
-    const cycleCount = 6;
-    const currentIdx = Math.min(this.activeSlot, cycleCount) - 1;
-    const nextSlot = ((((currentIdx + dir) % cycleCount) + cycleCount) % cycleCount) + 1;
-    this.requestSlotSwitch(nextSlot as WeaponSlot);
+    const currentIdx = slots.indexOf(this.activeSlot);
+    let nextIdx: number;
+    if (currentIdx >= 0) {
+      nextIdx = (currentIdx + dir + slots.length) % slots.length;
+    } else if (dir > 0) {
+      const higher = slots.findIndex((s) => s > this.activeSlot);
+      nextIdx = higher >= 0 ? higher : 0;
+    } else {
+      let lower = -1;
+      for (let i = slots.length - 1; i >= 0; i--) {
+        if (slots[i] < this.activeSlot) {
+          lower = i;
+          break;
+        }
+      }
+      nextIdx = lower >= 0 ? lower : slots.length - 1;
+    }
+    this.requestSlotSwitch(slots[nextIdx]);
   };
 
   private readonly onContextMenu = (e: MouseEvent): void => {
@@ -611,14 +639,16 @@ export class ControlsManager {
       return;
     }
 
-    // Loadout quick menu (B)
+    // Loadout / buy quick menu (B): only release inputs & exit Pointer Lock if menu actually opened
     if (e.code === 'KeyB' && !e.repeat) {
       e.preventDefault();
-      this.releaseAllInputs();
-      if (this.pointerLocked) {
-        this.exitPointerLock();
+      const opened = this.callbacks.onToggleLoadout?.();
+      if (opened === true) {
+        this.releaseAllInputs();
+        if (this.pointerLocked) {
+          this.exitPointerLock();
+        }
       }
-      this.callbacks.onToggleLoadout?.();
       return;
     }
 
@@ -633,8 +663,9 @@ export class ControlsManager {
       return;
     }
 
-    // Radio menu toggle (Z) when no modal overlay is open
+    // Radio menu toggle (Z) when no modal overlay is open and not spectating
     if (e.code === 'KeyZ' && !this.uiOverlayOpen && !e.repeat) {
+      if (this.spectating) return;
       e.preventDefault();
       this.callbacks.onRadioToggle?.();
       return;

@@ -743,6 +743,128 @@ describe('ControlsManager mobile touch mode', () => {
       (globalThis as { window?: unknown }).window = prevWindow;
     }
   });
+
+  it('keeps pointer lock and inputs when KeyB callback returns false, cycles wheel across setAvailableSlots (including C4 slot 7), and disables KeyZ while spectating', () => {
+    const docListeners: Record<string, Array<(e: unknown) => void>> = {};
+    const windowListeners: Record<string, Array<(e: unknown) => void>> = {};
+    const targetListeners: Record<string, Array<(e: unknown) => void>> = {};
+    let exitPointerLockCalls = 0;
+
+    const targetEl = {
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        (targetListeners[ev] ??= []).push(fn);
+      },
+      removeEventListener: () => {},
+      contains: () => true,
+    } as unknown as HTMLElement;
+
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+
+    const mockDoc = {
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        (docListeners[ev] ??= []).push(fn);
+      },
+      removeEventListener: () => {},
+      pointerLockElement: targetEl as unknown,
+      activeElement: null,
+      exitPointerLock: () => {
+        exitPointerLockCalls += 1;
+      },
+    };
+
+    (globalThis as { document?: unknown }).document = mockDoc;
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        (windowListeners[ev] ??= []).push(fn);
+      },
+      removeEventListener: () => {},
+    };
+
+    try {
+      let allowOpenLoadout = false;
+      let radioToggleCount = 0;
+      const selectedSlots: number[] = [];
+
+      const controls = new ControlsManager(targetEl, {
+        onToggleLoadout: () => allowOpenLoadout,
+        onRadioToggle: () => {
+          radioToggleCount += 1;
+        },
+        onSlotSelected: (slot) => {
+          selectedSlots.push(slot);
+        },
+      });
+      controls.setGameplayActive(true);
+
+      // Simulate active pointer lock
+      for (const fn of docListeners.pointerlockchange ?? []) {
+        fn({});
+      }
+      expect(controls.isPointerLocked()).toBe(true);
+
+      const dispatchKeyDown = (code: string) => {
+        for (const fn of windowListeners.keydown ?? []) {
+          fn({ code, repeat: false, preventDefault: () => {} });
+        }
+      };
+      const dispatchWheel = (deltaY: number) => {
+        for (const fn of targetListeners.wheel ?? []) {
+          fn({ deltaY });
+        }
+      };
+
+      // Hold W and press B when onToggleLoadout returns false (e.g. defuse buy phase ended):
+      // MUST NOT release held movement keys or call exitPointerLock()
+      dispatchKeyDown('KeyW');
+      dispatchKeyDown('KeyB');
+      expect(exitPointerLockCalls).toBe(0);
+      const whileMoving = controls.sampleInput(1 / 60);
+      expect(whileMoving.forward).toBe(1);
+
+      // When onToggleLoadout returns true (menu genuinely opened), inputs release and pointer unlocks
+      allowOpenLoadout = true;
+      dispatchKeyDown('KeyB');
+      expect(exitPointerLockCalls).toBe(1);
+      const afterMenuOpen = controls.sampleInput(1 / 60);
+      expect(afterMenuOpen.forward).toBe(0);
+
+      // Wheel cycling respects setAvailableSlots: includes slot 7 (C4) and skips empty slots (1, 4, 5)
+      controls.setAvailableSlots([2, 3, 6, 7]);
+      controls.syncWeaponState(2, false, false, false, 100);
+      dispatchWheel(100); // 2 -> 3
+      expect(controls.sampleInput(1 / 60).switchSlot).toBe(3);
+      dispatchWheel(100); // 3 -> 6 (skips empty 4 & 5)
+      expect(controls.sampleInput(1 / 60).switchSlot).toBe(6);
+      dispatchWheel(100); // 6 -> 7 (reaches C4!)
+      expect(controls.sampleInput(1 / 60).switchSlot).toBe(7);
+      dispatchWheel(100); // 7 -> 2 (wraps cleanly, skips empty 1)
+      expect(controls.sampleInput(1 / 60).switchSlot).toBe(2);
+      dispatchWheel(-100); // 2 -> 7 (reverse wrap back to C4)
+      expect(controls.sampleInput(1 / 60).switchSlot).toBe(7);
+      expect(selectedSlots).toEqual([3, 6, 7, 2, 7]);
+
+      // Knife-only single-slot preset does not emit redundant slot switches on wheel
+      controls.setAvailableSlots([3]);
+      controls.syncWeaponState(3, false, false, false, 200);
+      dispatchWheel(100);
+      expect(controls.sampleInput(1 / 60).switchSlot).toBe(0);
+
+      // KeyZ radio toggle works while alive, but is blocked while spectating
+      controls.setSpectating(false);
+      dispatchKeyDown('KeyZ');
+      expect(radioToggleCount).toBe(1);
+
+      controls.setSpectating(true);
+      dispatchKeyDown('KeyZ');
+      expect(radioToggleCount).toBe(1);
+
+      controls.dispose();
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDocument;
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
 });
 
 describe('GyroAimController orientation mapping and filtering', () => {

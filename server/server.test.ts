@@ -1340,4 +1340,157 @@ describe('Mini-CS LAN Server Integration (v2)', () => {
     );
     expect(fresh.match.winner).toBeNull();
   });
+
+  it('interrupts bomb plant/defuse on movement or firing, blocks dead buy-phase team-switch respawn, charges $650 for helmeted armor refill, and tags shotgun pelletIndex 0..7', async () => {
+    const server = await startServer({
+      roomManagerOptions: {
+        roomDefaults: {
+          defuseBuyTimeSec: 15,
+          defuseRoundTimeSec: 60,
+          defuseRoundEndSec: 0.4,
+          bombPlantTimeSec: 0.35,
+          bombDefuseTimeSec: 0.35,
+          bombFuseTimeSec: 5,
+        },
+      },
+    });
+    const ct = await connectClient(server.port);
+    const t1 = await connectClient(server.port);
+    const t2 = await connectClient(server.port);
+
+    ct.send({
+      type: 'create_room',
+      name: 'Defuse Guards',
+      mapId: 'mini_dust2',
+      mode: 'defuse',
+      maxPlayers: 6,
+      scoreLimit: 4,
+      timeLimitSec: 600,
+      playerName: 'CT_Guard',
+    });
+    const joined = await ct.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'room_joined' }> => m.type === 'room_joined',
+    );
+    const roomId = joined.room.id;
+    const room = server.roomManager.getRoom(roomId)!;
+
+    t1.send({ type: 'join_room', roomId, playerName: 'T_Planter', team: 't' });
+    await t1.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'room_joined' }> => m.type === 'room_joined',
+    );
+    t2.send({ type: 'join_room', roomId, playerName: 'T_Extra', team: 't' });
+    await t2.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'room_joined' }> => m.type === 'room_joined',
+    );
+
+    // 1. Damaged armor with existing helmet buying `kevlar_helmet` charges only KEVLAR_PRICE ($650)
+    const ctSpawnPos = room.getPlayerSnapshot(ct.id)!;
+    room.setPlayerPose(ct.id, ctSpawnPos.x, ctSpawnPos.y, ctSpawnPos.z, ctSpawnPos.yaw, 0, {
+      armor: 55,
+      hasHelmet: true,
+      money: 2000,
+    });
+    ct.send({ type: 'buy_item', item: 'kevlar_helmet' });
+    await ct.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'snapshot' }> =>
+        m.type === 'snapshot' && (m.players.find((p) => p.id === ct.id)?.armor ?? 0) === 100,
+    );
+    expect(room.getPlayerSnapshot(ct.id)?.money).toBe(2000 - KEVLAR_PRICE);
+    expect(room.getPlayerSnapshot(ct.id)?.hasHelmet).toBe(true);
+
+    // 2. Buy Nova ($1050) -> single shot emits 8 shot events with pelletIndex 0..7 (exactly one 0)
+    ct.send({ type: 'buy_item', item: 'nova' });
+    await ct.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'snapshot' }> =>
+        m.type === 'snapshot' && m.players.find((p) => p.id === ct.id)?.weaponId === 'nova',
+    );
+
+    // Position CT & T2 in clear sightline during buy phase so CT kills T2 (testing BOTH Nova pelletIndex & buy-phase dead select_team!)
+    const siteA = MAP_MINI_DUST2.bombSites!.find((s) => s.id === 'A')!;
+    const novaAim = aimAt(
+      { x: siteA.center.x - 2.0, y: siteA.center.y, z: siteA.center.z },
+      { x: siteA.center.x, y: siteA.center.y + 1.0, z: siteA.center.z },
+    );
+    room.setPlayerPose(ct.id, siteA.center.x - 2.0, siteA.center.y, siteA.center.z, novaAim.yaw, novaAim.pitch);
+    room.setPlayerPose(t2.id, siteA.center.x, siteA.center.y, siteA.center.z, Math.PI / 2, 0, {
+      armor: 0,
+      hp: 60,
+    });
+
+    const novaIdx = ct.messages.length;
+    ct.send({
+      type: 'input',
+      packet: makeInput({ seq: 1, yaw: novaAim.yaw, pitch: novaAim.pitch, fire: true }),
+    });
+    await ct.waitForEvent('kill', (ev) => ev.victimId === t2.id, 3000, novaIdx);
+    await sleep(40);
+    const novaShotEvents = ct.messages
+      .slice(novaIdx)
+      .filter(
+        (m): m is Extract<ServerMessage, { type: 'game_event' }> =>
+          m.type === 'game_event' && m.event.kind === 'shot' && m.event.weaponId === 'nova',
+      )
+      .map((m) => (m.event.kind === 'shot' ? m.event.pelletIndex : -1));
+    expect(novaShotEvents).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(novaShotEvents.filter((idx) => idx === 0)).toHaveLength(1);
+
+    // 3. T2 died during buy phase -> calling select_team('ct') MUST NOT respawn T2 this round!
+    expect(room.getMatchState().roundPhase).toBe('buy');
+    expect(room.getPlayerSnapshot(t2.id)?.alive).toBe(false);
+    const swTeamIdx = t2.messages.length;
+    t2.send({ type: 'select_team', team: 'ct' });
+    await t2.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'room_updated' }> =>
+        m.type === 'room_updated' && m.room.players.find((p) => p.id === t2.id)?.team === 'ct',
+      2000,
+      swTeamIdx,
+    );
+    expect(room.getPlayerSnapshot(t2.id)?.alive).toBe(false);
+
+    // 4. Planting interrupted by movement & firing, succeeds when stationary holding use
+    room.setPlayerPose(t1.id, siteA.center.x, siteA.center.y, siteA.center.z, 0, 0);
+    room.setPlayerPose(ct.id, siteA.center.x - 1.5, siteA.center.y, siteA.center.z, 0, 0);
+    // Start planting for ~140ms so plantProgress > 0
+    t1.send({ type: 'input', packet: makeInput({ seq: 1, use: true }) });
+    await sleep(140);
+    expect(room.getBombSnapshot()?.plantProgress ?? 0).toBeGreaterThan(0.1);
+
+    // Move forward while still holding use -> immediately interrupts & resets plantProgress to 0!
+    t1.send({ type: 'input', packet: makeInput({ seq: 2, dt: 0.05, forward: 1, use: true }) });
+    await sleep(40);
+    expect(room.getBombSnapshot()?.plantProgress).toBe(0);
+
+    // Reset to stationary, plant partially, then fire weapon while holding use -> interrupts & resets to 0!
+    room.setPlayerPose(t1.id, siteA.center.x, siteA.center.y, siteA.center.z, 0, 0);
+    t1.send({ type: 'input', packet: makeInput({ seq: 3, use: true, fire: false }) });
+    await sleep(140);
+    expect(room.getBombSnapshot()?.plantProgress ?? 0).toBeGreaterThan(0.1);
+
+    t1.send({ type: 'input', packet: makeInput({ seq: 4, use: true, fire: true }) });
+    await sleep(40);
+    expect(room.getBombSnapshot()?.plantProgress).toBe(0);
+
+    // Stand still & hold use cleanly (without firing) -> plant completes!
+    const plantIdx = t1.messages.length;
+    t1.send({ type: 'input', packet: makeInput({ seq: 5, use: true, fire: false }) });
+    await t1.waitForEvent('bomb_planted', undefined, 2500, plantIdx);
+    t1.send({ type: 'input', packet: makeInput({ seq: 6, use: false }) });
+
+    // 5. Defusing interrupted by firing/moving, succeeds when CT stays stationary holding use
+    ct.send({ type: 'input', packet: makeInput({ seq: 2, use: true, fire: false }) });
+    await sleep(140);
+    expect(room.getBombSnapshot()?.defuseProgress ?? 0).toBeGreaterThan(0.1);
+
+    // CT moves while holding use -> immediately cancels defuseProgress back to 0!
+    ct.send({ type: 'input', packet: makeInput({ seq: 3, dt: 0.05, forward: 1, use: true }) });
+    await sleep(40);
+    expect(room.getBombSnapshot()?.defuseProgress).toBe(0);
+
+    // Stand still within 2.2m holding use -> defuse completes cleanly!
+    room.setPlayerPose(ct.id, siteA.center.x - 1.0, siteA.center.y, siteA.center.z, 0, 0);
+    const defuseIdx = ct.messages.length;
+    ct.send({ type: 'input', packet: makeInput({ seq: 4, use: true, fire: false }) });
+    const defused = await ct.waitForEvent('bomb_defused', undefined, 2500, defuseIdx);
+    expect(defused.defuserId).toBe(ct.id);
+  });
 });

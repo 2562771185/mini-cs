@@ -1,5 +1,6 @@
 import { MAPS, getBombSiteAt, isInBuyZone } from '../../shared/maps';
 import type { MapDef, MapId, Vec3 } from '../../shared/maps';
+import { EYE_CROUCH_HEIGHT, EYE_HEIGHT } from '../../shared/physics';
 import { RADIO_LIST, RADIO_MESSAGES } from '../../shared/protocol';
 import type {
   BombSnapshot,
@@ -22,9 +23,17 @@ import {
   KEVLAR_PRICE,
   WEAPONS,
   getBuyableItemPrice,
+  isPrimaryWeapon,
+  isSecondaryWeapon,
   isSlotAllowedByPreset,
 } from '../../shared/weapons';
-import type { BuyableItem, WeaponId, WeaponSlot } from '../../shared/weapons';
+import type {
+  BuyableItem,
+  PrimaryWeaponId,
+  SecondaryWeaponId,
+  WeaponId,
+  WeaponSlot,
+} from '../../shared/weapons';
 import {
   formatMatchTime,
   getMapShortName,
@@ -225,11 +234,16 @@ export class HudView {
   private chatOpen = false;
   private buyMenuOpen = false;
   private radioMenuOpen = false;
+  private touchEditorOpen = false;
+  private spectating = false;
   private touchMode = false;
   private lastSlotTouchMs = 0;
 
   private localPlayerId: string | null = null;
   private currentLoadout: Loadout = { ...DEFAULT_LOADOUT };
+  private roomLoadout: Loadout | null = null;
+  private defuseOwnedPrimary: PrimaryWeaponId | null = null;
+  private defuseOwnedSecondary: SecondaryWeaponId | null = null;
   private currentMap: MapDef | null = null;
   private lastLocalPos: Vec3 = { x: 0, y: 0, z: 0 };
   private lastLocalYaw = 0;
@@ -267,6 +281,7 @@ export class HudView {
 
   // DOM refs
   private readonly flashOverlay: HTMLDivElement;
+  private readonly smokeOverlay: HTMLDivElement;
   private readonly hurtVignette: HTMLDivElement;
   private readonly scopeEl: HTMLDivElement;
   private readonly crosshairEl: HTMLDivElement;
@@ -376,6 +391,11 @@ export class HudView {
     this.scopeEl.style.background =
       'radial-gradient(circle at center, rgba(165, 220, 255, 0.03) 0%, rgba(10, 18, 28, 0.05) 37.5vmin, rgba(0, 0, 0, 0.72) 40.6vmin, #000000 41.3vmin, #000000 100%)';
     this.scopeEl.innerHTML = this.buildScopeSvgMarkup();
+
+    // 3b. In-Smoke Fullscreen Fog Overlay (z-index 21: above scope, below core HUD)
+    this.smokeOverlay = document.createElement('div');
+    this.smokeOverlay.className = 'hud-smoke-overlay';
+    this.smokeOverlay.dataset.testid = 'hud-smoke-overlay';
 
     // 4. Dynamic CS Crosshair
     this.crosshairEl = document.createElement('div');
@@ -850,6 +870,7 @@ export class HudView {
     this.layer.append(
       this.hurtVignette,
       this.scopeEl,
+      this.smokeOverlay,
       this.crosshairEl,
       this.damageRingEl,
       this.hitmarkerEl,
@@ -993,6 +1014,11 @@ export class HudView {
 
   public hide(): void {
     this.visible = false;
+    this.touchEditorOpen = false;
+    this.spectating = false;
+    this.roomLoadout = null;
+    this.defuseOwnedPrimary = null;
+    this.defuseOwnedSecondary = null;
     this.layer.classList.add('hidden');
     this.pointerLockBanner.classList.add('hidden');
     this.closeChatInput();
@@ -1008,7 +1034,22 @@ export class HudView {
 
   public setLoadout(loadout: Loadout): void {
     this.currentLoadout = { ...loadout };
-    this.updateSlotLabels();
+    this.updateSlotLabels(this.lastMatch, this.lastLocalPlayer);
+  }
+
+  public setRoomLoadout(loadout: Loadout | null): void {
+    this.roomLoadout = loadout ? { ...loadout } : null;
+    if (!loadout) {
+      this.defuseOwnedPrimary = null;
+      this.defuseOwnedSecondary = null;
+    } else if (this.lastMatch?.mode === 'defuse') {
+      this.defuseOwnedPrimary = this.lastLocalPlayer?.hasPrimary === false ? null : loadout.primary;
+      this.defuseOwnedSecondary = loadout.secondary;
+    }
+    this.updateSlotLabels(this.lastMatch, this.lastLocalPlayer);
+    if (this.buyMenuOpen) {
+      this.refreshBuyMenuStates();
+    }
   }
 
   public setMap(mapId: MapId | null): void {
@@ -1038,11 +1079,32 @@ export class HudView {
     this.updatePointerLockBanner();
   }
 
+  public setTouchEditorOpen(open: boolean): void {
+    this.touchEditorOpen = open;
+    if (open) {
+      this.closeBuyMenu();
+      this.closeRadioMenu();
+      this.closeChatInput();
+    }
+    this.updatePointerLockBanner();
+  }
+
+  public setSpectating(spectating: boolean): void {
+    if (this.spectating === spectating) return;
+    this.spectating = spectating;
+    if (spectating) {
+      this.closeRadioMenu();
+    }
+    this.updatePointerLockBanner();
+  }
+
   public setMatchEnded(ended: boolean): void {
     this.matchEnded = ended;
     if (ended) {
+      this.spectating = false;
       this.deathBannerEl.classList.add('hidden');
       this.scopeEl.classList.add('hidden');
+      this.smokeOverlay.style.opacity = '0';
       this.bombPromptEl.classList.add('hidden');
       this.bombProgressEl.classList.add('hidden');
       this.spectatorBannerEl.classList.add('hidden');
@@ -1084,10 +1146,21 @@ export class HudView {
   }
 
   public openRadioMenu(): void {
-    if (!this.visible || this.matchEnded || this.pauseMenuOpen || this.buyMenuOpen) return;
+    if (
+      !this.visible ||
+      this.matchEnded ||
+      this.pauseMenuOpen ||
+      this.buyMenuOpen ||
+      this.chatOpen ||
+      this.touchEditorOpen ||
+      this.spectating
+    ) {
+      return;
+    }
     if (this.radioMenuOpen) return;
     this.radioMenuOpen = true;
     this.radioMenuEl.classList.remove('hidden');
+    this.updatePointerLockBanner();
     this.callbacks.onRadioStateChange?.(true);
   }
 
@@ -1095,6 +1168,7 @@ export class HudView {
     if (!this.radioMenuOpen) return;
     this.radioMenuOpen = false;
     this.radioMenuEl.classList.add('hidden');
+    this.updatePointerLockBanner();
     this.callbacks.onRadioStateChange?.(false);
   }
 
@@ -1212,10 +1286,14 @@ export class HudView {
   }
 
   public resetMatchEffects(): void {
+    this.spectating = false;
     this.flashStart = 0;
     this.flashDurationMs = 0;
     this.flashIntensity = 0;
     this.flashOverlay.style.opacity = '0';
+    this.smokeOverlay.style.opacity = '0';
+    this.defuseOwnedPrimary = null;
+    this.defuseOwnedSecondary = null;
     this.hurtVignetteUntil = 0;
     this.hurtVignette.style.opacity = '0';
     this.hitmarkerStart = 0;
@@ -1282,9 +1360,29 @@ export class HudView {
       const isSpectator = localPlayer.team === 'spec';
       const isDefuseDeadSpec =
         match?.mode === 'defuse' && !localPlayer.alive && match.phase === 'playing';
+      const isSpectating =
+        isSpectator ||
+        isDefuseDeadSpec ||
+        (!localPlayer.alive && localPlayer.spectatingTargetId !== null);
+      if (this.spectating !== isSpectating) {
+        this.spectating = isSpectating;
+        if (isSpectating) {
+          this.closeRadioMenu();
+        }
+        this.updatePointerLockBanner();
+      }
 
       // Sync active primary/secondary slot label in non-gungame modes
-      if (match?.mode !== 'gungame') {
+      if (match?.mode === 'defuse') {
+        if (localPlayer.hasPrimary === false) {
+          this.defuseOwnedPrimary = null;
+        } else if (localPlayer.activeSlot === 1 && isPrimaryWeapon(localPlayer.weaponId)) {
+          this.defuseOwnedPrimary = localPlayer.weaponId;
+        }
+        if (localPlayer.activeSlot === 2 && isSecondaryWeapon(localPlayer.weaponId)) {
+          this.defuseOwnedSecondary = localPlayer.weaponId;
+        }
+      } else if (match?.mode !== 'gungame') {
         if (localPlayer.activeSlot === 1 && localPlayer.weaponId !== this.currentLoadout.primary) {
           const w = WEAPONS[localPlayer.weaponId];
           if (w && w.slot === 1) {
@@ -1311,12 +1409,13 @@ export class HudView {
       const spread = state.spread ?? WEAPONS[localPlayer.weaponId]?.baseSpread ?? 0.01;
       this.targetSpreadGap = Math.max(4, Math.min(48, 4 + spread * 320));
 
-      // Scope & crosshair visibility
+      // Scope, smoke fog & crosshair visibility
       const showScope = !isSpectator && localPlayer.alive && localPlayer.scoped && !this.matchEnded;
       this.scopeEl.classList.toggle('hidden', !showScope);
       const showCrosshair =
         !isSpectator && localPlayer.alive && !localPlayer.scoped && !this.matchEnded;
       this.crosshairEl.classList.toggle('hidden', !showCrosshair);
+      this.updateSmokeOverlay(localPlayer, players);
 
       // Snapshot flash fallback
       if (localPlayer.flashBlindSec > 0.05 && !isSpectator) {
@@ -1343,7 +1442,12 @@ export class HudView {
         this.refreshBuyMenuStates();
       }
     } else {
+      if (this.spectating) {
+        this.spectating = false;
+        this.updatePointerLockBanner();
+      }
       this.scopeEl.classList.add('hidden');
+      this.smokeOverlay.style.opacity = '0';
       this.crosshairEl.classList.add('hidden');
       this.deathBannerEl.classList.add('hidden');
       this.spectatorBannerEl.classList.add('hidden');
@@ -1559,8 +1663,65 @@ export class HudView {
       !this.pauseMenuOpen &&
       !this.buyMenuOpen &&
       !this.chatOpen &&
+      !this.radioMenuOpen &&
+      !this.touchEditorOpen &&
+      !this.spectating &&
       !this.matchEnded;
     this.pointerLockBanner.classList.toggle('hidden', !shouldShow);
+  }
+
+  private updateSmokeOverlay(
+    localPlayer: PlayerSnapshot,
+    players: readonly PlayerSnapshot[],
+  ): void {
+    if (this.matchEnded || this.lastSmokes.length === 0) {
+      this.smokeOverlay.style.opacity = '0';
+      return;
+    }
+
+    let crouched = false;
+    if (localPlayer.alive) {
+      crouched = localPlayer.crouched;
+    } else if (localPlayer.spectatingTargetId) {
+      const target = players.find((p) => p.id === localPlayer.spectatingTargetId);
+      crouched = Boolean(target?.crouched);
+    }
+
+    const eyeX = this.lastLocalPos.x;
+    const eyeY = this.lastLocalPos.y + (crouched ? EYE_CROUCH_HEIGHT : EYE_HEIGHT);
+    const eyeZ = this.lastLocalPos.z;
+
+    let maxDensity = 0;
+    for (let i = 0; i < this.lastSmokes.length; i++) {
+      const s = this.lastSmokes[i];
+      if (s.remainingSec <= 0 || s.radius <= 0) continue;
+
+      const maxDur = s.maxDurationSec > 0 ? s.maxDurationSec : 15;
+      const elapsed = Math.max(0, maxDur - s.remainingSec);
+      const bloomRaw = Math.min(1, elapsed / 1.2);
+      const bloom = 1 - Math.pow(1 - bloomRaw, 3);
+      const fadeOut = s.remainingSec < 2.5 ? Math.max(0, s.remainingSec / 2.5) : 1;
+      const phaseWeight = Math.min(1, bloomRaw * 1.4) * fadeOut;
+      if (phaseWeight <= 0.002) continue;
+
+      const effRadius = s.radius * (0.35 + 0.65 * bloom);
+      const outerR = effRadius * 1.05;
+      const innerR = effRadius * 0.78;
+      const dx = eyeX - s.x;
+      const dy = eyeY - (s.y + s.radius * 0.45);
+      const dz = eyeZ - s.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist >= outerR) continue;
+
+      const t = Math.max(0, Math.min(1, (outerR - dist) / Math.max(1e-4, outerR - innerR)));
+      const smooth = t * t * (3 - 2 * t);
+      const density = smooth * 0.94 * phaseWeight;
+      if (density > maxDensity) {
+        maxDensity = density;
+      }
+    }
+
+    this.smokeOverlay.style.opacity = maxDensity > 0.002 ? maxDensity.toFixed(3) : '0';
   }
 
   private updateTopBar(
@@ -1710,6 +1871,33 @@ export class HudView {
     }
   }
 
+  private resolveOwnedPrimary(
+    player?: PlayerSnapshot | null,
+    match?: MatchState | null,
+  ): PrimaryWeaponId | null {
+    if (match?.mode === 'defuse') {
+      if (player && player.hasPrimary === false) return null;
+      if (player && player.activeSlot === 1 && isPrimaryWeapon(player.weaponId)) {
+        return player.weaponId;
+      }
+      return this.defuseOwnedPrimary ?? this.roomLoadout?.primary ?? this.currentLoadout.primary;
+    }
+    return this.currentLoadout.primary;
+  }
+
+  private resolveOwnedSecondary(
+    player?: PlayerSnapshot | null,
+    match?: MatchState | null,
+  ): SecondaryWeaponId {
+    if (match?.mode === 'defuse') {
+      if (player && player.activeSlot === 2 && isSecondaryWeapon(player.weaponId)) {
+        return player.weaponId;
+      }
+      return this.defuseOwnedSecondary ?? this.roomLoadout?.secondary ?? this.currentLoadout.secondary;
+    }
+    return this.currentLoadout.secondary;
+  }
+
   private updateSlotLabels(match?: MatchState | null, player?: PlayerSnapshot | null): void {
     const slot1 = this.slotNameElements.get(1);
     if (slot1) {
@@ -1719,11 +1907,14 @@ export class HudView {
       } else if (match?.mode === 'defuse' && player && player.hasPrimary === false) {
         slot1.textContent = '无主武器';
       } else {
-        slot1.textContent = getWeaponShortLabel(this.currentLoadout.primary);
+        const primaryId = this.resolveOwnedPrimary(player, match) ?? this.currentLoadout.primary;
+        slot1.textContent = getWeaponShortLabel(primaryId);
       }
     }
     const slot2 = this.slotNameElements.get(2);
-    if (slot2) slot2.textContent = getWeaponShortLabel(this.currentLoadout.secondary);
+    if (slot2) {
+      slot2.textContent = getWeaponShortLabel(this.resolveOwnedSecondary(player, match));
+    }
   }
 
   private updateWeaponDock(player: PlayerSnapshot, match: MatchState | null): void {
@@ -1937,6 +2128,9 @@ export class HudView {
           } else if (lp.armor >= 100 && !lp.hasHelmet) {
             price = HELMET_UPGRADE_PRICE;
             ownedLabel = '升级头盔';
+          } else if (lp.hasHelmet && lp.armor < 100) {
+            price = KEVLAR_PRICE;
+            ownedLabel = '补充护甲';
           }
         } else if (item === 'he') {
           owned = lp.hasHe;
@@ -1947,6 +2141,14 @@ export class HudView {
         } else if (item === 'smoke') {
           owned = lp.hasSmoke;
           ownedLabel = owned ? '已携带' : '';
+        } else if (isPrimaryWeapon(item)) {
+          const ownedPrimary = lp.hasPrimary ? this.resolveOwnedPrimary(lp, match) : null;
+          owned = Boolean(lp.hasPrimary && ownedPrimary === item);
+          ownedLabel = owned ? (lp.weaponId === item ? '已装备' : '已拥有') : '';
+        } else if (isSecondaryWeapon(item)) {
+          const ownedSecondary = this.resolveOwnedSecondary(lp, match);
+          owned = ownedSecondary === item;
+          ownedLabel = owned ? (lp.weaponId === item ? '已装备' : '已拥有') : '';
         } else if (lp.weaponId === item) {
           owned = true;
           ownedLabel = '已装备';

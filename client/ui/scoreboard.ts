@@ -1,6 +1,7 @@
 import { MAP_LIST } from '../../shared/maps';
 import type { MapId } from '../../shared/maps';
 import type {
+  BombSnapshot,
   GameMode,
   Loadout,
   MatchState,
@@ -55,6 +56,7 @@ export interface MatchEndInfo {
 
 export interface ScoreboardCallbacks {
   onResumeGame?: () => void;
+  onPauseMenuClosed?: () => void;
   onSelectLoadout?: (loadout: Loadout) => void;
   onSelectTeam?: (team: Team) => void;
   onLeaveRoom?: () => void;
@@ -472,7 +474,7 @@ export class ScoreboardMenuView {
     this.switchSpecBtn.addEventListener('click', () => {
       this.callbacks.onSelectTeam?.('spec');
       this.closePauseMenu();
-      this.callbacks.onResumeGame?.();
+      this.callbacks.onPauseMenuClosed?.();
     });
 
     teamRow.append(this.switchCtBtn, this.switchTBtn, this.switchFfaBtn, this.switchSpecBtn);
@@ -553,6 +555,7 @@ export class ScoreboardMenuView {
           : 'all';
       this.callbacks.onUpdateRoomSettings?.({ mapId, mode, weaponPreset });
       this.closePauseMenu();
+      this.callbacks.onPauseMenuClosed?.();
     });
 
     const restartHostBtn = document.createElement('button');
@@ -563,6 +566,7 @@ export class ScoreboardMenuView {
     restartHostBtn.addEventListener('click', () => {
       this.callbacks.onRestartMatch?.();
       this.closePauseMenu();
+      this.callbacks.onPauseMenuClosed?.();
     });
 
     hostActions.append(applyHostBtn, restartHostBtn);
@@ -854,6 +858,7 @@ export class ScoreboardMenuView {
     if (selfId) this.localPlayerId = selfId;
     if (!room || room.id !== prevId) {
       this.headshotsByPlayer.clear();
+      this.sbTimerEl.classList.remove('timer-c4-armed');
     }
     if (room) {
       this.sbRoomNameEl.textContent = room.name;
@@ -878,12 +883,14 @@ export class ScoreboardMenuView {
 
   public resetMatchStats(): void {
     this.headshotsByPlayer.clear();
+    this.sbTimerEl.classList.remove('timer-c4-armed');
   }
 
   public updateLiveState(
     match: MatchState | null,
     players: readonly PlayerSnapshot[],
     localPingMs?: number,
+    bomb?: BombSnapshot | null,
   ): void {
     this.match = match;
     this.snapshots = players;
@@ -892,9 +899,15 @@ export class ScoreboardMenuView {
     }
 
     if (match) {
-      const displayTime =
-        match.mode === 'defuse' ? match.roundTimerSec : match.timeRemainingSec;
-      this.sbTimerEl.textContent = formatMatchTime(displayTime);
+      if (match.mode === 'defuse' && bomb?.state === 'planted') {
+        this.sbTimerEl.textContent = `C4 ${formatMatchTime(bomb.fuseRemainingSec)}`;
+        this.sbTimerEl.classList.add('timer-c4-armed');
+      } else {
+        const displayTime =
+          match.mode === 'defuse' ? match.roundTimerSec : match.timeRemainingSec;
+        this.sbTimerEl.textContent = formatMatchTime(displayTime);
+        this.sbTimerEl.classList.remove('timer-c4-armed');
+      }
       this.sbModeBadgeEl.className = getModeBadgeClass(match.mode);
       this.sbModeBadgeEl.textContent = getModeLabel(match.mode);
       this.sbMapBadgeEl.textContent = getMapShortName(match.mapId);
@@ -1039,6 +1052,7 @@ export class ScoreboardMenuView {
     this.setScoreboardVisible(false);
     this.closePauseMenu();
     this.hideMatchEnd();
+    this.sbTimerEl.classList.remove('timer-c4-armed');
   }
 
   public dispose(): void {

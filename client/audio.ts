@@ -615,6 +615,17 @@ export class AudioManager {
     this.playTone(ctx, out, 'sine', now, dur * 0.7, freq * 2, freq * 2, 0.05 * vol, 0.002);
   }
 
+  /** Short crisp keypad tap cue when starting to hold E to plant C4. */
+  playC4PlantStart(): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out } = env;
+    const now = ctx.currentTime;
+
+    this.playTone(ctx, out, 'triangle', now, 0.036, 1620, 1620, 0.13, 0.002);
+    this.playTone(ctx, out, 'triangle', now + 0.048, 0.04, 1980, 1980, 0.14, 0.002);
+  }
+
   playC4Plant(): void {
     const env = this.ensureReady();
     if (!env) return;
@@ -627,6 +638,17 @@ export class AudioManager {
       this.playTone(ctx, out, 'triangle', now + i * 0.055, 0.045, notes[i], notes[i], 0.14, 0.002);
     }
     this.playTone(ctx, out, 'sine', now + 0.25, 0.14, 2880, 2880, 0.22, 0.003);
+  }
+
+  /** Short metallic latch/snip click when starting to hold E to defuse C4. */
+  playC4DefuseStart(): void {
+    const env = this.ensureReady();
+    if (!env) return;
+    const { ctx, out, noise } = env;
+    const now = ctx.currentTime;
+
+    this.playNoiseBurst(ctx, out, noise, now, 0.028, 0.18, 'highpass', 3100, 1950, 1.9);
+    this.playTone(ctx, out, 'triangle', now + 0.01, 0.045, 2150, 1380, 0.15, 0.001);
   }
 
   playC4Defuse(): void {

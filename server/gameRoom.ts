@@ -158,6 +158,8 @@ interface RoomPlayer {
   fireCooldowns: Map<WeaponId, number>;
   prevFireHeld: boolean;
   useHeld: boolean;
+  bombActionInterrupted: boolean;
+  diedThisRound: boolean;
   kills: number;
   deaths: number;
   headshots: number;
@@ -226,6 +228,7 @@ const MAX_CHAT_LENGTH = 200;
 const MAX_ROOM_NAME_LENGTH = 40;
 const BOMB_PICKUP_RADIUS = 1.6;
 const BOMB_DEFUSE_RADIUS = 2.2;
+const BOMB_ACTION_MAX_HORIZ_SPEED = 0.6;
 const BOMB_CENTER_DAMAGE = 400;
 const INSPECT_COOLDOWN_MS = 1500;
 const RADIO_COOLDOWN_MS = 1000;
@@ -518,6 +521,8 @@ export class GameRoom {
       fireCooldowns: new Map(),
       prevFireHeld: false,
       useHeld: false,
+      bombActionInterrupted: false,
+      diedThisRound: false,
       kills: 0,
       deaths: 0,
       headshots: 0,
@@ -631,6 +636,7 @@ export class GameRoom {
     if (player.hasC4) {
       this.dropBombFromPlayer(player);
     }
+    this.cancelBombActionForPlayer(playerId);
 
     this.players.delete(playerId);
     player.client.roomId = null;
@@ -761,6 +767,10 @@ export class GameRoom {
     if (player.hasC4) {
       this.dropBombFromPlayer(player);
     }
+    this.cancelBombActionForPlayer(playerId);
+
+    const wasSpec = player.team === 'spec';
+    const wasFullHpAlive = player.alive && player.hp >= MAX_PLAYER_HP;
 
     player.team = requestedTeam;
 
@@ -771,7 +781,10 @@ export class GameRoom {
       const teamWasMissing =
         (requestedTeam === 'ct' && !this.roundStartedWithCt) ||
         (requestedTeam === 't' && !this.roundStartedWithT);
-      if (this.roundPhase === 'buy' || teamWasMissing) {
+      const canSpawnThisRound =
+        !player.diedThisRound &&
+        ((this.roundPhase === 'buy' && (wasSpec || wasFullHpAlive)) || teamWasMissing);
+      if (canSpawnThisRound) {
         this.spawnPlayer(player, true, { freshDefuseGear: true });
         if (requestedTeam === 'ct') this.roundStartedWithCt = true;
         if (requestedTeam === 't') {
@@ -919,10 +932,14 @@ export class GameRoom {
         });
         return;
       }
-      const cost =
-        player.armor >= MAX_PLAYER_ARMOR && !player.hasHelmet
-          ? HELMET_UPGRADE_PRICE
-          : KEVLAR_HELMET_PRICE;
+      let cost: number;
+      if (player.armor >= MAX_PLAYER_ARMOR && !player.hasHelmet) {
+        cost = HELMET_UPGRADE_PRICE;
+      } else if (player.hasHelmet && player.armor < MAX_PLAYER_ARMOR) {
+        cost = KEVLAR_PRICE;
+      } else {
+        cost = KEVLAR_HELMET_PRICE;
+      }
       if (player.money < cost) {
         player.client.send({
           type: 'error',
@@ -1622,8 +1639,23 @@ export class GameRoom {
       const pkt = player.inputQueue.shift()!;
       processed += 1;
 
-      // 1. Track Use key (plant / defuse C4)
+      // 1. Track Use key (plant / defuse C4) and interrupt active plant/defuse on movement/combat actions
       player.useHeld = Boolean(pkt.use);
+
+      const activeBeforeSwitch = WEAPONS[this.getActiveWeaponId(player)];
+      const isSwitchingSlot =
+        pkt.switchSlot >= 1 && pkt.switchSlot <= 7 && pkt.switchSlot !== player.activeSlot;
+      const isC4PlantClick =
+        Boolean(pkt.fire) && !isSwitchingSlot && activeBeforeSwitch.kind === 'c4';
+      const interruptsBombAction =
+        Boolean(pkt.jump) ||
+        (Boolean(pkt.fire) && !isC4PlantClick) ||
+        Boolean(pkt.reload) ||
+        (isSwitchingSlot && this.isPlayerPerformingBombAction(player.client.id));
+      if (interruptsBombAction) {
+        player.bombActionInterrupted = true;
+        this.cancelBombActionForPlayer(player.client.id);
+      }
 
       // 2. Weapon slot switch
       if (pkt.switchSlot >= 1 && pkt.switchSlot <= 7) {
@@ -1870,6 +1902,7 @@ export class GameRoom {
             hitSurface: false,
             hitPlayerId: playerHit.playerId,
             headshot,
+            pelletIndex: i,
           });
 
           if (victim && victim.alive && victim.spawnProtectionSec <= 0) {
@@ -1907,6 +1940,7 @@ export class GameRoom {
             hitSurface: worldHit !== null,
             hitPlayerId: null,
             headshot: false,
+            pelletIndex: i,
           });
         }
       }
@@ -1948,6 +1982,7 @@ export class GameRoom {
           hitSurface: false,
           hitPlayerId: playerHit.playerId,
           headshot,
+          pelletIndex: 0,
         });
 
         if (victim && victim.alive && victim.spawnProtectionSec <= 0) {
@@ -1971,6 +2006,7 @@ export class GameRoom {
           hitSurface: worldHit !== null,
           hitPlayerId: null,
           headshot: false,
+          pelletIndex: 0,
         });
       }
       return;
@@ -2285,8 +2321,10 @@ export class GameRoom {
     if (victim.hasC4) {
       this.dropBombFromPlayer(victim);
     }
+    this.cancelBombActionForPlayer(victim.client.id);
 
     victim.alive = false;
+    victim.diedThisRound = true;
     victim.hp = 0;
     victim.physics.vx = 0;
     victim.physics.vy = 0;
@@ -2435,121 +2473,172 @@ export class GameRoom {
     }
   }
 
-  private stepBomb(dt: number): boolean {
+  private isPlayerPerformingBombAction(playerId: string): boolean {
     if (!this.bomb) return false;
+    return (
+      (this.bomb.planterId === playerId && this.bomb.plantElapsedSec > 0) ||
+      (this.bomb.defuserId === playerId && this.bomb.defuseElapsedSec > 0)
+    );
+  }
 
-    if (this.bomb.state === 'carried') {
-      const carrier = this.bomb.carrierId ? this.players.get(this.bomb.carrierId) : undefined;
-      if (!carrier || !carrier.alive || carrier.team !== 't') {
-        if (carrier) {
-          this.dropBombFromPlayer(carrier);
+  private cancelBombActionForPlayer(playerId: string): void {
+    if (!this.bomb) return;
+    let cancelled = false;
+    if (this.bomb.planterId === playerId) {
+      if (this.bomb.plantElapsedSec > 0) cancelled = true;
+      this.bomb.planterId = null;
+      this.bomb.plantElapsedSec = 0;
+      if (this.bomb.state === 'carried') {
+        this.bomb.site = null;
+      }
+    }
+    if (this.bomb.defuserId === playerId) {
+      if (this.bomb.defuseElapsedSec > 0) cancelled = true;
+      this.bomb.defuserId = null;
+      this.bomb.defuseElapsedSec = 0;
+    }
+    if (cancelled) {
+      this.broadcastSnapshot();
+    }
+  }
+
+  private clearBombActionInterruptFlags(): void {
+    for (const p of this.players.values()) {
+      p.bombActionInterrupted = false;
+    }
+  }
+
+  private stepBomb(dt: number): boolean {
+    if (!this.bomb) {
+      this.clearBombActionInterruptFlags();
+      return false;
+    }
+
+    try {
+      if (this.bomb.state === 'carried') {
+        const carrier = this.bomb.carrierId ? this.players.get(this.bomb.carrierId) : undefined;
+        if (!carrier || !carrier.alive || carrier.team !== 't') {
+          if (carrier) {
+            this.dropBombFromPlayer(carrier);
+          } else {
+            this.bomb.state = 'dropped';
+            this.bomb.carrierId = null;
+            this.bomb.planterId = null;
+            this.bomb.plantElapsedSec = 0;
+          }
+          return false;
+        }
+
+        this.bomb.x = carrier.physics.x;
+        this.bomb.y = carrier.physics.y;
+        this.bomb.z = carrier.physics.z;
+
+        const site = getBombSiteAt(this.map, carrier.physics);
+        const carrierHorizSpeed = Math.hypot(carrier.physics.vx, carrier.physics.vz);
+        const carrierFiringNonC4 =
+          carrier.prevFireHeld && WEAPONS[this.getActiveWeaponId(carrier)].kind !== 'c4';
+        const canPlant =
+          carrier.useHeld &&
+          site !== null &&
+          carrier.physics.onGround &&
+          carrierHorizSpeed <= BOMB_ACTION_MAX_HORIZ_SPEED &&
+          !carrier.bombActionInterrupted &&
+          !carrierFiringNonC4;
+        if (canPlant && site) {
+          this.bomb.planterId = carrier.client.id;
+          this.bomb.site = site.id;
+          this.bomb.plantElapsedSec += dt;
+          if (this.bomb.plantElapsedSec >= this.bombPlantTimeSec) {
+            this.completeBombPlant(carrier, site.id);
+          }
         } else {
-          this.bomb.state = 'dropped';
-          this.bomb.carrierId = null;
           this.bomb.planterId = null;
           this.bomb.plantElapsedSec = 0;
+          this.bomb.site = null;
         }
         return false;
       }
 
-      this.bomb.x = carrier.physics.x;
-      this.bomb.y = carrier.physics.y;
-      this.bomb.z = carrier.physics.z;
-
-      const site = getBombSiteAt(this.map, carrier.physics);
-      if (carrier.useHeld && site && carrier.physics.onGround) {
-        this.bomb.planterId = carrier.client.id;
-        this.bomb.site = site.id;
-        this.bomb.plantElapsedSec += dt;
-        if (this.bomb.plantElapsedSec >= this.bombPlantTimeSec) {
-          this.completeBombPlant(carrier, site.id);
-        }
-      } else {
-        this.bomb.planterId = null;
-        this.bomb.plantElapsedSec = 0;
-        this.bomb.site = null;
-      }
-      return false;
-    }
-
-    if (this.bomb.state === 'dropped') {
-      const bombPos: Vec3 = { x: this.bomb.x, y: this.bomb.y, z: this.bomb.z };
-      for (const p of this.players.values()) {
-        if (!p.alive || p.team !== 't') continue;
-        if (dist3(p.physics, bombPos) <= BOMB_PICKUP_RADIUS) {
-          this.bomb.state = 'carried';
-          this.bomb.carrierId = p.client.id;
-          this.bomb.planterId = null;
-          this.bomb.plantElapsedSec = 0;
-          this.bomb.site = null;
-          p.hasC4 = true;
-          this.broadcastEvent({
-            kind: 'bomb_picked_up',
-            carrierId: p.client.id,
-            carrierName: p.client.name,
-          });
-          this.broadcastSnapshot();
-          break;
-        }
-      }
-      return false;
-    }
-
-    if (this.bomb.state === 'planted') {
-      this.bomb.fuseRemainingSec = Math.max(0, this.bomb.fuseRemainingSec - dt);
-      const bombPos: Vec3 = { x: this.bomb.x, y: this.bomb.y, z: this.bomb.z };
-
-      // Check existing or new CT defuser within 2.2m holding Use
-      let defuser: RoomPlayer | null = null;
-      if (this.bomb.defuserId) {
-        const existing = this.players.get(this.bomb.defuserId);
-        if (
-          existing &&
-          existing.alive &&
-          existing.team === 'ct' &&
-          existing.useHeld &&
-          dist3(existing.physics, bombPos) <= BOMB_DEFUSE_RADIUS
-        ) {
-          defuser = existing;
-        }
-      }
-
-      if (!defuser) {
+      if (this.bomb.state === 'dropped') {
+        const bombPos: Vec3 = { x: this.bomb.x, y: this.bomb.y, z: this.bomb.z };
         for (const p of this.players.values()) {
-          if (
-            p.alive &&
-            p.team === 'ct' &&
-            p.useHeld &&
-            dist3(p.physics, bombPos) <= BOMB_DEFUSE_RADIUS
-          ) {
-            defuser = p;
+          if (!p.alive || p.team !== 't') continue;
+          if (dist3(p.physics, bombPos) <= BOMB_PICKUP_RADIUS) {
+            this.bomb.state = 'carried';
+            this.bomb.carrierId = p.client.id;
+            this.bomb.planterId = null;
+            this.bomb.plantElapsedSec = 0;
+            this.bomb.site = null;
+            p.hasC4 = true;
+            this.broadcastEvent({
+              kind: 'bomb_picked_up',
+              carrierId: p.client.id,
+              carrierName: p.client.name,
+            });
+            this.broadcastSnapshot();
             break;
           }
         }
+        return false;
       }
 
-      if (defuser) {
-        if (this.bomb.defuserId !== defuser.client.id) {
-          this.bomb.defuserId = defuser.client.id;
+      if (this.bomb.state === 'planted') {
+        this.bomb.fuseRemainingSec = Math.max(0, this.bomb.fuseRemainingSec - dt);
+        const bombPos: Vec3 = { x: this.bomb.x, y: this.bomb.y, z: this.bomb.z };
+
+        const canPlayerDefuse = (p: RoomPlayer): boolean =>
+          p.alive &&
+          p.team === 'ct' &&
+          p.useHeld &&
+          p.physics.onGround &&
+          Math.hypot(p.physics.vx, p.physics.vz) <= BOMB_ACTION_MAX_HORIZ_SPEED &&
+          !p.bombActionInterrupted &&
+          !p.prevFireHeld &&
+          dist3(p.physics, bombPos) <= BOMB_DEFUSE_RADIUS;
+
+        // Check existing or new CT defuser within 2.2m holding Use while stationary
+        let defuser: RoomPlayer | null = null;
+        if (this.bomb.defuserId) {
+          const existing = this.players.get(this.bomb.defuserId);
+          if (existing && canPlayerDefuse(existing)) {
+            defuser = existing;
+          }
+        }
+
+        if (!defuser) {
+          for (const p of this.players.values()) {
+            if (canPlayerDefuse(p)) {
+              defuser = p;
+              break;
+            }
+          }
+        }
+
+        if (defuser) {
+          if (this.bomb.defuserId !== defuser.client.id) {
+            this.bomb.defuserId = defuser.client.id;
+            this.bomb.defuseElapsedSec = 0;
+          }
+          this.bomb.defuseElapsedSec += dt;
+          if (this.bomb.defuseElapsedSec >= this.bombDefuseTimeSec) {
+            this.completeBombDefuse(defuser);
+            return true;
+          }
+        } else {
+          this.bomb.defuserId = null;
           this.bomb.defuseElapsedSec = 0;
         }
-        this.bomb.defuseElapsedSec += dt;
-        if (this.bomb.defuseElapsedSec >= this.bombDefuseTimeSec) {
-          this.completeBombDefuse(defuser);
+
+        if (this.bomb.fuseRemainingSec <= 0) {
+          this.detonateBomb();
           return true;
         }
-      } else {
-        this.bomb.defuserId = null;
-        this.bomb.defuseElapsedSec = 0;
       }
 
-      if (this.bomb.fuseRemainingSec <= 0) {
-        this.detonateBomb();
-        return true;
-      }
+      return false;
+    } finally {
+      this.clearBombActionInterruptFlags();
     }
-
-    return false;
   }
 
   private assignBombToCarrier(carrier: RoomPlayer): void {
@@ -2678,6 +2767,7 @@ export class GameRoom {
         victim.hp = Math.max(0, victim.hp - dmg);
         if (victim.hp <= 0) {
           victim.alive = false;
+          victim.diedThisRound = true;
           victim.deaths += 1;
           victim.hasPrimary = false;
           victim.armor = 0;
@@ -2824,6 +2914,8 @@ export class GameRoom {
     for (const p of this.players.values()) {
       p.hasC4 = false;
       p.killStreak = 0;
+      p.diedThisRound = false;
+      p.bombActionInterrupted = false;
       if (p.team === 'spec') {
         this.enterSpectatorState(p);
         continue;
@@ -3000,6 +3092,8 @@ export class GameRoom {
       p.headshots = 0;
       p.killStreak = 0;
       p.hasC4 = false;
+      p.diedThisRound = false;
+      p.bombActionInterrupted = false;
       p.gunGameLevel = this.mode === 'gungame' && p.team !== 'spec' ? 1 : 0;
       if (this.mode === 'defuse') {
         p.money = START_MONEY;

@@ -229,6 +229,7 @@ export type GameEvent =
       hitSurface: boolean;
       hitPlayerId: string | null;
       headshot: boolean;
+      pelletIndex?: number;
     }
   | {
       kind: 'hit';

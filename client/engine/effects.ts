@@ -38,11 +38,18 @@ interface ExplosionEntry {
   fireballMat: THREE.MeshBasicMaterial;
   ring: THREE.Mesh;
   ringMat: THREE.MeshBasicMaterial;
-  light: THREE.PointLight;
-  lightPeak: number;
   kind: 'he' | 'flash' | 'c4';
   age: number;
   lifetime: number;
+}
+
+interface PooledExplosionLight {
+  light: THREE.PointLight;
+  active: boolean;
+  age: number;
+  lifetime: number;
+  peak: number;
+  falloffPower: number;
 }
 
 interface GrenadeVisualEntry {
@@ -77,13 +84,13 @@ interface WorldBombVisual {
   model: THREE.Group;
   ledMesh: THREE.Mesh;
   ledMat: THREE.MeshBasicMaterial;
-  ledLight: THREE.PointLight;
   blinkTimer: number;
   blinkOn: boolean;
 }
 
 const MAX_DECALS = 64;
 const MAX_PARTICLES = 240;
+const EXPLOSION_LIGHT_POOL_SIZE = 3;
 const UP_VEC = new THREE.Vector3(0, 1, 0);
 const Z_VEC = new THREE.Vector3(0, 0, 1);
 
@@ -213,6 +220,10 @@ export class EffectsManager {
   private worldBomb: WorldBombVisual | null = null;
   private bombSnapshot: BombSnapshot | null = null;
 
+  // Permanently mounted pooled point lights (never added/removed dynamically so WebGL shaders never recompile)
+  private readonly c4LedLight: THREE.PointLight;
+  private readonly explosionLightPool: PooledExplosionLight[] = [];
+
   // Shared reusable geometries & textures
   private readonly tracerGeo: THREE.CylinderGeometry;
   private readonly decalGeo: THREE.PlaneGeometry;
@@ -233,6 +244,56 @@ export class EffectsManager {
     this.ringGeo = new THREE.RingGeometry(0.65, 1.0, 28);
     this.bulletHoleTex = createBulletHoleTexture();
     this.smokePuffTex = createSmokePuffTexture();
+
+    // Dedicated C4 LED blinking light + 3 pooled transient explosion/flash lights
+    this.c4LedLight = new THREE.PointLight('#ff2222', 0, 4.8);
+    this.group.add(this.c4LedLight);
+
+    for (let i = 0; i < EXPLOSION_LIGHT_POOL_SIZE; i++) {
+      const light = new THREE.PointLight('#ff9436', 0, 20);
+      this.group.add(light);
+      this.explosionLightPool.push({
+        light,
+        active: false,
+        age: 0,
+        lifetime: 0.5,
+        peak: 0,
+        falloffPower: 2,
+      });
+    }
+  }
+
+  private acquireExplosionLight(
+    x: number,
+    y: number,
+    z: number,
+    color: string,
+    peak: number,
+    distance: number,
+    lifetime: number,
+    falloffPower: number,
+  ): void {
+    let chosen = this.explosionLightPool[0];
+    if (!chosen) return;
+    for (let i = 0; i < this.explosionLightPool.length; i++) {
+      const slot = this.explosionLightPool[i];
+      if (!slot.active) {
+        chosen = slot;
+        break;
+      }
+      if (slot.light.intensity < chosen.light.intensity) {
+        chosen = slot;
+      }
+    }
+    chosen.active = true;
+    chosen.age = 0;
+    chosen.lifetime = Math.max(0.05, lifetime);
+    chosen.peak = peak;
+    chosen.falloffPower = falloffPower;
+    chosen.light.color.set(color);
+    chosen.light.distance = distance;
+    chosen.light.position.set(x, y, z);
+    chosen.light.intensity = peak;
   }
 
   spawnShotEffect(
@@ -552,10 +613,17 @@ export class EffectsManager {
     ring.scale.setScalar(0.3);
     expGroup.add(ring);
 
-    const lightPeak = isHe ? 14 : 18;
-    const light = new THREE.PointLight(isHe ? '#ff9436' : '#e8f6ff', lightPeak, isHe ? 18 : 20);
-    light.position.y = 0.4;
-    expGroup.add(light);
+    const lifetime = isHe ? 0.58 : 0.26;
+    this.acquireExplosionLight(
+      origin.x,
+      origin.y + 0.4,
+      origin.z,
+      isHe ? '#ff9436' : '#e8f6ff',
+      isHe ? 14 : 18,
+      isHe ? 18 : 20,
+      lifetime,
+      isHe ? 2.0 : 2.5,
+    );
 
     this.group.add(expGroup);
     this.explosions.push({
@@ -564,11 +632,9 @@ export class EffectsManager {
       fireballMat,
       ring,
       ringMat,
-      light,
-      lightPeak,
       kind,
       age: 0,
-      lifetime: isHe ? 0.58 : 0.26,
+      lifetime,
     });
 
     if (isHe) {
@@ -663,10 +729,17 @@ export class EffectsManager {
     ring.scale.setScalar(0.8);
     expGroup.add(ring);
 
-    const lightPeak = 36;
-    const light = new THREE.PointLight('#ff9a38', lightPeak, 46);
-    light.position.y = 1.2;
-    expGroup.add(light);
+    const c4Lifetime = 1.45;
+    this.acquireExplosionLight(
+      origin.x,
+      origin.y + 1.2,
+      origin.z,
+      '#ff9a38',
+      36,
+      46,
+      c4Lifetime,
+      1.8,
+    );
 
     this.group.add(expGroup);
     this.explosions.push({
@@ -675,11 +748,9 @@ export class EffectsManager {
       fireballMat,
       ring,
       ringMat,
-      light,
-      lightPeak,
       kind: 'c4',
       age: 0,
-      lifetime: 1.45,
+      lifetime: c4Lifetime,
     });
 
     // Intense outward flying incandescent debris
@@ -855,8 +926,8 @@ export class EffectsManager {
     if (!shouldShow || !bomb) {
       if (this.worldBomb) {
         this.worldBomb.root.visible = false;
-        this.worldBomb.ledLight.intensity = 0;
       }
+      this.c4LedLight.intensity = 0;
       return;
     }
 
@@ -881,17 +952,12 @@ export class EffectsManager {
       ledMesh.position.set(0.056, 0.085, -0.045);
       root.add(ledMesh);
 
-      const ledLight = new THREE.PointLight('#ff2222', 0, 4.8);
-      ledLight.position.set(0.056, 0.16, -0.045);
-      root.add(ledLight);
-
       this.group.add(root);
       this.worldBomb = {
         root,
         model: built.group,
         ledMesh,
         ledMat,
-        ledLight,
         blinkTimer: 0,
         blinkOn: true,
       };
@@ -899,6 +965,7 @@ export class EffectsManager {
 
     this.worldBomb.root.visible = true;
     this.worldBomb.root.position.set(bomb.x, bomb.y + 0.045, bomb.z);
+    this.c4LedLight.position.set(bomb.x + 0.056, bomb.y + 0.205, bomb.z - 0.045);
   }
 
   update(dt: number): void {
@@ -979,20 +1046,31 @@ export class EffectsManager {
           exp.fireballMat.opacity = Math.max(0, (1 - t) * 0.96);
           exp.ring.scale.setScalar(1.2 + easeOut * 21.0);
           exp.ringMat.opacity = Math.max(0, (1 - t) * 0.82);
-          exp.light.intensity = exp.lightPeak * Math.pow(1 - t, 1.8);
         } else if (exp.kind === 'he') {
           exp.fireball.scale.setScalar(0.35 + easeOut * 3.1);
           exp.fireballMat.opacity = Math.max(0, (1 - t) * 0.92);
           exp.ring.scale.setScalar(0.4 + easeOut * 5.8);
           exp.ringMat.opacity = Math.max(0, (1 - t) * 0.72);
-          exp.light.intensity = exp.lightPeak * Math.pow(1 - t, 2);
         } else {
           exp.fireball.scale.setScalar(0.3 + easeOut * 2.4);
           exp.fireballMat.opacity = Math.max(0, (1 - t) * 0.98);
           exp.ring.scale.setScalar(0.3 + easeOut * 3.8);
           exp.ringMat.opacity = Math.max(0, (1 - t) * 0.85);
-          exp.light.intensity = exp.lightPeak * Math.pow(1 - t, 2.5);
         }
+      }
+    }
+
+    // Update pooled transient explosion lights
+    for (let i = 0; i < this.explosionLightPool.length; i++) {
+      const slot = this.explosionLightPool[i];
+      if (!slot.active) continue;
+      slot.age += safeDt;
+      if (slot.age >= slot.lifetime) {
+        slot.active = false;
+        slot.light.intensity = 0;
+      } else {
+        const t = slot.age / slot.lifetime;
+        slot.light.intensity = slot.peak * Math.pow(1 - t, slot.falloffPower);
       }
     }
 
@@ -1042,14 +1120,14 @@ export class EffectsManager {
         this.worldBomb.ledMat.color.set('#ff2424');
         this.worldBomb.ledMat.opacity = 0.25 + pulseFrac * 0.75;
         this.worldBomb.ledMesh.scale.setScalar(0.018 + pulseFrac * 0.018);
-        this.worldBomb.ledLight.color.set('#ff2222');
-        this.worldBomb.ledLight.intensity = pulseFrac * (2.6 + urgency * 2.2);
+        this.c4LedLight.color.set('#ff2222');
+        this.c4LedLight.intensity = pulseFrac * (2.6 + urgency * 2.2);
       } else if (state === 'defused') {
         this.worldBomb.ledMat.color.set('#38bdf8');
         this.worldBomb.ledMat.opacity = 0.9;
         this.worldBomb.ledMesh.scale.setScalar(0.02);
-        this.worldBomb.ledLight.color.set('#38bdf8');
-        this.worldBomb.ledLight.intensity = 1.2;
+        this.c4LedLight.color.set('#38bdf8');
+        this.c4LedLight.intensity = 1.2;
       } else {
         // Dropped C4: gentle warm amber pulse so T players can spot it on ground
         this.worldBomb.blinkTimer += safeDt;
@@ -1057,8 +1135,8 @@ export class EffectsManager {
         this.worldBomb.ledMat.color.set('#f59e0b');
         this.worldBomb.ledMat.opacity = 0.35 + glow * 0.65;
         this.worldBomb.ledMesh.scale.setScalar(0.02);
-        this.worldBomb.ledLight.color.set('#f59e0b');
-        this.worldBomb.ledLight.intensity = glow * 1.4;
+        this.c4LedLight.color.set('#f59e0b');
+        this.c4LedLight.intensity = glow * 1.4;
       }
     }
   }
@@ -1107,10 +1185,27 @@ export class EffectsManager {
       this.worldBomb.ledMat.dispose();
       this.worldBomb = null;
     }
+
+    // Reset pooled point lights to idle (0 intensity) without removing from scene graph
+    this.c4LedLight.intensity = 0;
+    for (let i = 0; i < this.explosionLightPool.length; i++) {
+      const slot = this.explosionLightPool[i];
+      slot.active = false;
+      slot.age = 0;
+      slot.light.intensity = 0;
+    }
   }
 
   dispose(): void {
     this.clearAll();
+    this.group.remove(this.c4LedLight);
+    this.c4LedLight.dispose();
+    for (let i = 0; i < this.explosionLightPool.length; i++) {
+      const slot = this.explosionLightPool[i];
+      this.group.remove(slot.light);
+      slot.light.dispose();
+    }
+    this.explosionLightPool.length = 0;
     this.tracerGeo.dispose();
     this.decalGeo.dispose();
     this.particleBoxGeo.dispose();
