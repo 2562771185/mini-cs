@@ -1,7 +1,24 @@
-import type { WeaponId } from '../shared/weapons';
+import { WEAPONS, type WeaponId } from '../shared/weapons';
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
+}
+
+const saturationCurveCache = new Map<number, Float32Array<ArrayBuffer>>();
+
+function makeDistortionCurve(drive: number): Float32Array<ArrayBuffer> {
+  const key = Math.round(drive * 100) / 100;
+  let curve = saturationCurveCache.get(key);
+  if (!curve) {
+    const samples = 256;
+    curve = new Float32Array(new ArrayBuffer(samples * 4));
+    for (let i = 0; i < samples; i++) {
+      const x = (i * 2) / samples - 1;
+      curve[i] = ((3 + key) * x * 20 * (Math.PI / 180)) / (Math.PI + key * Math.abs(x));
+    }
+    saturationCurveCache.set(key, curve);
+  }
+  return curve;
 }
 
 /**
@@ -106,14 +123,19 @@ export class AudioManager {
     return buffer;
   }
 
-  private createSaturationCurve(amount: number): Float32Array<ArrayBuffer> {
-    const samples = 256;
-    const curve = new Float32Array(new ArrayBuffer(samples * 4));
-    for (let i = 0; i < samples; i++) {
-      const x = (i * 2) / samples - 1;
-      curve[i] = ((3 + amount) * x * 20 * (Math.PI / 180)) / (Math.PI + amount * Math.abs(x));
+  private resolvePannedOutput(ctx: AudioContext, out: AudioNode, pan?: number): AudioNode {
+    if (pan === undefined || !Number.isFinite(pan)) return out;
+    const clampedPan = clamp(pan, -1, 1);
+    if (Math.abs(clampedPan) <= 0.01) return out;
+    if (typeof ctx.createStereoPanner !== 'function') return out;
+    try {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = clampedPan;
+      panner.connect(out);
+      return panner;
+    } catch {
+      return out;
     }
-    return curve;
   }
 
   private distanceAttenuation(distance: number | undefined, refDist: number, maxDist: number): number {
@@ -156,7 +178,7 @@ export class AudioManager {
 
     if (drive > 0) {
       const shaper = ctx.createWaveShaper();
-      shaper.curve = this.createSaturationCurve(drive);
+      shaper.curve = makeDistortionCurve(drive);
       src.connect(filter);
       filter.connect(shaper);
       shaper.connect(gain);
@@ -199,7 +221,7 @@ export class AudioManager {
     osc.stop(startTime + duration + 0.02);
   }
 
-  playShot(weaponId: WeaponId, distance?: number): void {
+  playShot(weaponId: WeaponId, distance?: number, pan?: number): void {
     if (weaponId === 'he' || weaponId === 'flash' || weaponId === 'smoke') {
       this.playGrenadeThrow();
       return;
@@ -210,7 +232,7 @@ export class AudioManager {
 
     const env = this.ensureReady();
     if (!env) return;
-    const { ctx, out, noise } = env;
+    const { ctx, out: masterOut, noise } = env;
 
     const isSuppressed = weaponId === 'usp' || weaponId === 'm4a1' || weaponId === 'mp5';
     const isShotgun = weaponId === 'nova' || weaponId === 'xm1014';
@@ -237,6 +259,7 @@ export class AudioManager {
     const vol = this.distanceAttenuation(distance, refDist, maxRange);
     if (vol <= 0.005) return;
 
+    const out = this.resolvePannedOutput(ctx, masterOut, pan);
     const now = ctx.currentTime;
     const pitchJitter = 0.96 + Math.random() * 0.08;
 
@@ -350,13 +373,8 @@ export class AudioManager {
   }
 
   playReload(weaponId: WeaponId): void {
-    if (
-      weaponId === 'knife' ||
-      weaponId === 'he' ||
-      weaponId === 'flash' ||
-      weaponId === 'smoke' ||
-      weaponId === 'c4'
-    ) {
+    const reloadDur = WEAPONS[weaponId]?.reloadTimeSec ?? 0;
+    if (reloadDur <= 0) {
       return;
     }
     const env = this.ensureReady();
@@ -365,19 +383,20 @@ export class AudioManager {
     const now = ctx.currentTime;
 
     const isHeavy = weaponId === 'awp' || weaponId === 'ak47' || weaponId === 'nova' || weaponId === 'xm1014';
-    const scale = weaponId === 'awp' ? 1.25 : weaponId === 'p90' ? 1.15 : weaponId === 'usp' ? 0.78 : 1.0;
 
-    // 1. Mag latch release + mag slide out (or first shell insert)
-    this.playTone(ctx, out, 'triangle', now + 0.05, 0.035, 1600, 900, 0.14, 0.002);
-    this.playNoiseBurst(ctx, out, noise, now + 0.08, 0.09, 0.12, 'bandpass', 2200, 1100, 2.4);
+    // 1. Mag latch release + mag slide out (scaled to weapon reloadTimeSec)
+    const tLatch = now + Math.min(0.12, reloadDur * 0.04);
+    const tOut = now + Math.min(0.24, reloadDur * 0.1);
+    this.playTone(ctx, out, 'triangle', tLatch, 0.035, 1600, 900, 0.14, 0.002);
+    this.playNoiseBurst(ctx, out, noise, tOut, 0.09, 0.12, 'bandpass', 2200, 1100, 2.4);
 
-    // 2. Mag tap insert
-    const tIn = now + 0.65 * scale;
+    // 2. Mag tap insert — aligned cleanly with viewmodel magTap peak (p ≈ 0.56)
+    const tIn = now + reloadDur * 0.56;
     this.playTone(ctx, out, 'triangle', tIn, 0.05, isHeavy ? 520 : 760, 240, 0.22, 0.002);
     this.playNoiseBurst(ctx, out, noise, tIn, 0.06, 0.16, 'bandpass', 1800, 900, 2.0);
 
-    // 3. Bolt / slide rack clack
-    const tRack = now + 1.15 * scale;
+    // 3. Bolt / slide rack clack (~0.80 of reload duration, finishes cleanly before ready)
+    const tRack = now + Math.min(Math.max(reloadDur * 0.72, reloadDur - 0.18), reloadDur * 0.8);
     this.playNoiseBurst(ctx, out, noise, tRack, 0.065, 0.18, 'bandpass', 2700, 1800, 3.0);
     this.playTone(ctx, out, 'square', tRack + 0.06, 0.04, isHeavy ? 1150 : 1650, 720, 0.13, 0.002);
   }
@@ -392,14 +411,15 @@ export class AudioManager {
     this.playNoiseBurst(ctx, out, noise, now, 0.02, 0.14, 'highpass', 3000, 2000, 1.5);
   }
 
-  playFootstep(distance?: number): void {
+  playFootstep(distance?: number, pan?: number): void {
     const env = this.ensureReady();
     if (!env) return;
-    const { ctx, out, noise } = env;
+    const { ctx, out: masterOut, noise } = env;
 
     const vol = this.distanceAttenuation(distance, 4.5, 19);
     if (vol <= 0.01) return;
 
+    const out = this.resolvePannedOutput(ctx, masterOut, pan);
     const now = ctx.currentTime;
     const jitter = 0.88 + Math.random() * 0.24;
     this.playTone(ctx, out, 'sine', now, 0.055, 105 * jitter, 46, 0.14 * vol, 0.003);
@@ -458,14 +478,15 @@ export class AudioManager {
     this.playTone(ctx, out, 'sine', now + 0.02, 0.05, 2900, 2200, 0.07, 0.002);
   }
 
-  playGrenadeBounce(distance?: number): void {
+  playGrenadeBounce(distance?: number, pan?: number): void {
     const env = this.ensureReady();
     if (!env) return;
-    const { ctx, out, noise } = env;
+    const { ctx, out: masterOut, noise } = env;
 
     const vol = this.distanceAttenuation(distance, 6, 26);
     if (vol <= 0.008) return;
 
+    const out = this.resolvePannedOutput(ctx, masterOut, pan);
     const now = ctx.currentTime;
     const jitter = 0.92 + Math.random() * 0.16;
     this.playTone(ctx, out, 'triangle', now, 0.065, 980 * jitter, 760 * jitter, 0.2 * vol, 0.001);
@@ -473,14 +494,15 @@ export class AudioManager {
     this.playNoiseBurst(ctx, out, noise, now, 0.03, 0.15 * vol, 'bandpass', 2200, 1200, 2.0);
   }
 
-  playExplosion(distance?: number): void {
+  playExplosion(distance?: number, pan?: number): void {
     const env = this.ensureReady();
     if (!env) return;
-    const { ctx, out, noise } = env;
+    const { ctx, out: masterOut, noise } = env;
 
     const vol = this.distanceAttenuation(distance, 16, 75);
     if (vol <= 0.008) return;
 
+    const out = this.resolvePannedOutput(ctx, masterOut, pan);
     const now = ctx.currentTime;
     // Deep filtered sub-bass rumble
     this.playTone(ctx, out, 'sine', now, 0.9, 105, 22, 0.88 * vol, 0.004);
@@ -492,7 +514,7 @@ export class AudioManager {
     this.playNoiseBurst(ctx, out, noise, now + 0.14, 0.55, 0.25 * vol, 'bandpass', 1400, 380, 1.3);
   }
 
-  playFlashbang(blindIntensity: number, distance?: number): void {
+  playFlashbang(blindIntensity: number, distance?: number, pan?: number): void {
     const env = this.ensureReady();
     if (!env) return;
     const { ctx, out, noise } = env;
@@ -506,11 +528,12 @@ export class AudioManager {
 
     const now = ctx.currentTime;
 
-    // Sharp concussive flashbang pop
+    // Sharp concussive flashbang pop (panned spatially; tinnitus stays centered)
     if (popVol > 0.008) {
-      this.playTone(ctx, out, 'triangle', now, 0.12, 260, 65, 0.52 * popVol, 0.001);
-      this.playNoiseBurst(ctx, out, noise, now, 0.18, 0.68 * popVol, 'bandpass', 3200, 620, 0.85, 22);
-      this.playNoiseBurst(ctx, out, noise, now, 0.06, 0.48 * popVol, 'highpass', 4000, 2200, 0.8, 12);
+      const popOut = this.resolvePannedOutput(ctx, out, pan);
+      this.playTone(ctx, popOut, 'triangle', now, 0.12, 260, 65, 0.52 * popVol, 0.001);
+      this.playNoiseBurst(ctx, popOut, noise, now, 0.18, 0.68 * popVol, 'bandpass', 3200, 620, 0.85, 22);
+      this.playNoiseBurst(ctx, popOut, noise, now, 0.06, 0.48 * popVol, 'highpass', 4000, 2200, 0.8, 12);
     }
 
     // Fading high-pitched tinnitus ring proportional to blindIntensity
@@ -582,14 +605,15 @@ export class AudioManager {
     this.playTone(ctx, out, 'triangle', now + 0.018, 0.025, 2950, 2200, 0.1, 0.001);
   }
 
-  playSmokeDeploy(distance?: number): void {
+  playSmokeDeploy(distance?: number, pan?: number): void {
     const env = this.ensureReady();
     if (!env) return;
-    const { ctx, out, noise } = env;
+    const { ctx, out: masterOut, noise } = env;
 
     const vol = this.distanceAttenuation(distance, 12, 46);
     if (vol <= 0.008) return;
 
+    const out = this.resolvePannedOutput(ctx, masterOut, pan);
     const now = ctx.currentTime;
     // Initial pressurized canister pop + sustained hissing gas plume
     this.playTone(ctx, out, 'triangle', now, 0.07, 290, 88, 0.3 * vol, 0.002);
@@ -598,15 +622,16 @@ export class AudioManager {
     this.playNoiseBurst(ctx, out, noise, now + 0.08, 1.15, 0.18 * vol, 'highpass', 3800, 2100, 0.8);
   }
 
-  playC4Beep(distance?: number, urgency = 0): void {
+  playC4Beep(distance?: number, urgency = 0, pan?: number): void {
     const env = this.ensureReady();
     if (!env) return;
-    const { ctx, out } = env;
+    const { ctx, out: masterOut } = env;
 
     const clampedUrgency = clamp(urgency, 0, 1);
     const vol = this.distanceAttenuation(distance, 14, 55);
     if (vol <= 0.008) return;
 
+    const out = this.resolvePannedOutput(ctx, masterOut, pan);
     const now = ctx.currentTime;
     const freq = 2820 + clampedUrgency * 360;
     const dur = 0.082 - clampedUrgency * 0.022;
@@ -664,14 +689,15 @@ export class AudioManager {
     this.playTone(ctx, out, 'sine', now + 0.22, 0.28, 1318.5, 1318.5, 0.22, 0.005); // E6
   }
 
-  playC4Explode(distance?: number): void {
+  playC4Explode(distance?: number, pan?: number): void {
     const env = this.ensureReady();
     if (!env) return;
-    const { ctx, out, noise } = env;
+    const { ctx, out: masterOut, noise } = env;
 
     const vol = this.distanceAttenuation(distance, 26, 120);
     if (vol <= 0.008) return;
 
+    const out = this.resolvePannedOutput(ctx, masterOut, pan);
     const now = ctx.currentTime;
     // Massive earth-shaking C4 blast: sub-bass tremor + colossal shockwave + rubble tail
     this.playTone(ctx, out, 'sine', now, 1.75, 88, 18, 0.95 * vol, 0.004);

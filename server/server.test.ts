@@ -1493,4 +1493,85 @@ describe('Mini-CS LAN Server Integration (v2)', () => {
     const defused = await ct.waitForEvent('bomb_defused', undefined, 2500, defuseIdx);
     expect(defused.defuserId).toBe(ct.id);
   });
+
+  it('emits strictly monotonic deterministic simulation serverTime and coalesces multiple same-tick dirty state updates into one snapshot', async () => {
+    const server = await startServer();
+    const c1 = await connectClient(server.port);
+    const c2 = await connectClient(server.port);
+
+    c1.send({
+      type: 'create_room',
+      name: 'Clock & Coalesce',
+      mapId: 'mini_dust2',
+      mode: 'defuse',
+      maxPlayers: 4,
+      scoreLimit: 5,
+      timeLimitSec: 300,
+      playerName: 'ClockCT',
+    });
+    const joined = await c1.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'room_joined' }> => m.type === 'room_joined',
+    );
+    const roomId = joined.room.id;
+    const room = server.roomManager.getRoom(roomId)!;
+
+    c2.send({ type: 'join_room', roomId, playerName: 'ClockT', team: 't' });
+    await c2.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'room_joined' }> => m.type === 'room_joined',
+    );
+    // Ensure c1 has received the join snapshot before starting the synchronous burst
+    await c1.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'snapshot' }> =>
+        m.type === 'snapshot' && m.players.length === 2,
+    );
+
+    // Give c1 enough money and trigger multiple state updates synchronously in one burst
+    const p1Pos = room.getPlayerSnapshot(c1.id)!;
+    const burstStartIdx = c1.messages.length;
+    room.setPlayerPose(c1.id, p1Pos.x, p1Pos.y, p1Pos.z, p1Pos.yaw, 0, { money: 8000 });
+    room.handleBuyItem(c1.id, 'kevlar_helmet');
+    room.handleBuyItem(c1.id, 'he');
+    room.handleBuyItem(c1.id, 'flash');
+    room.handleBuyItem(c1.id, 'smoke');
+    room.handleBuyItem(c1.id, 'm4a1');
+
+    // Wait for at least 6 snapshots (~250-300ms) so both coalesced tick and steady 20Hz cadence are observed
+    await sleep(320);
+
+    const snaps = c1.messages
+      .slice(burstStartIdx)
+      .filter((m): m is Extract<ServerMessage, { type: 'snapshot' }> => m.type === 'snapshot');
+    expect(snaps.length).toBeGreaterThanOrEqual(5);
+
+    // 1. Coalescing: no duplicate snapshots share the same tick number, and the very first post-burst snapshot already carries ALL 5 buys!
+    const seenTicks = new Set<number>();
+    for (let i = 0; i < snaps.length; i++) {
+      expect(seenTicks.has(snaps[i].tick)).toBe(false);
+      seenTicks.add(snaps[i].tick);
+      if (i > 0) {
+        expect(snaps[i].serverTime).toBeGreaterThan(snaps[i - 1].serverTime);
+        expect(snaps[i].tick).toBeGreaterThan(snaps[i - 1].tick);
+        // Deterministic sim clock: delta(serverTime) matches delta(tick) * (1000 / 60) within 1ms rounding
+        const expectedDeltaMs = ((snaps[i].tick - snaps[i - 1].tick) * 1000) / 60;
+        const actualDeltaMs = snaps[i].serverTime - snaps[i - 1].serverTime;
+        expect(Math.abs(actualDeltaMs - expectedDeltaMs)).toBeLessThanOrEqual(1.5);
+      }
+    }
+
+    const firstCoalescedPlayer = snaps[0].players.find((p) => p.id === c1.id)!;
+    expect(firstCoalescedPlayer.armor).toBe(100);
+    expect(firstCoalescedPlayer.hasHelmet).toBe(true);
+    expect(firstCoalescedPlayer.hasHe).toBe(true);
+    expect(firstCoalescedPlayer.hasFlash).toBe(true);
+    expect(firstCoalescedPlayer.hasSmoke).toBe(true);
+    expect(firstCoalescedPlayer.weaponId).toBe('m4a1');
+
+    // 2. Both clients received matching broadcasts via sendRaw single serialization
+    const c2Snaps = c2.messages.filter(
+      (m): m is Extract<ServerMessage, { type: 'snapshot' }> =>
+        m.type === 'snapshot' && m.tick === snaps[0].tick,
+    );
+    expect(c2Snaps).toHaveLength(1);
+    expect(c2Snaps[0].serverTime).toBe(snaps[0].serverTime);
+  });
 });

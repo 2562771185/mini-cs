@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { Team } from '../../shared/protocol';
 import { WEAPONS, type WeaponId } from '../../shared/weapons';
 
@@ -9,22 +10,6 @@ export interface BuiltWeaponMesh {
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
-}
-
-function makePart(
-  geom: THREE.BufferGeometry,
-  mat: THREE.Material,
-  x: number,
-  y: number,
-  z: number,
-  rx = 0,
-  ry = 0,
-  rz = 0,
-): THREE.Mesh {
-  const m = new THREE.Mesh(geom, mat);
-  m.position.set(x, y, z);
-  m.rotation.set(rx, ry, rz);
-  return m;
 }
 
 type WeaponMaterialKey =
@@ -64,24 +49,60 @@ const WEAPON_MATERIAL_PARAMS: Record<WeaponMaterialKey, THREE.MeshStandardMateri
   wireRed: { color: '#d9483b', roughness: 0.6, metalness: 0.1 },
 };
 
-/**
- * Creates a recognizable low-poly 3D weapon mesh oriented with barrel pointing along -Z
- * and grip anchored near origin (0, 0, 0). Used by both first-person viewmodels and
- * third-person character models.
- * Materials are lazily instantiated per weapon so zero unattached materials are leaked.
- */
-export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
-  const group = new THREE.Group();
-  group.name = `weapon_${weaponId}`;
+const sharedWeaponMaterials = new Map<WeaponMaterialKey, THREE.MeshStandardMaterial>();
 
-  const createdMaterials = new Map<WeaponMaterialKey, THREE.MeshStandardMaterial>();
-  const getMat = (key: WeaponMaterialKey): THREE.MeshStandardMaterial => {
-    let m = createdMaterials.get(key);
-    if (!m) {
-      m = new THREE.MeshStandardMaterial(WEAPON_MATERIAL_PARAMS[key]);
-      createdMaterials.set(key, m);
+function getSharedWeaponMaterial(key: WeaponMaterialKey): THREE.MeshStandardMaterial {
+  let mat = sharedWeaponMaterials.get(key);
+  if (!mat) {
+    mat = new THREE.MeshStandardMaterial(WEAPON_MATERIAL_PARAMS[key]);
+    mat.userData.sharedMaterial = true;
+    sharedWeaponMaterials.set(key, mat);
+  }
+  return mat;
+}
+
+interface WeaponGeometryBucket {
+  materialKey: WeaponMaterialKey;
+  geometries: THREE.BufferGeometry[];
+}
+
+interface CachedWeaponTemplate {
+  parts: Array<{ materialKey: WeaponMaterialKey; geometry: THREE.BufferGeometry }>;
+  muzzlePosition: THREE.Vector3;
+}
+
+const weaponTemplateCache = new Map<WeaponId, CachedWeaponTemplate>();
+
+const TMP_PART_MATRIX = new THREE.Matrix4();
+const TMP_PART_POS = new THREE.Vector3();
+const TMP_PART_EULER = new THREE.Euler();
+const TMP_PART_QUAT = new THREE.Quaternion();
+const TMP_PART_SCALE = new THREE.Vector3(1, 1, 1);
+
+function buildWeaponTemplate(weaponId: WeaponId): CachedWeaponTemplate {
+  const buckets = new Map<WeaponMaterialKey, THREE.BufferGeometry[]>();
+  const addPart = (
+    geom: THREE.BufferGeometry,
+    matKey: WeaponMaterialKey,
+    x: number,
+    y: number,
+    z: number,
+    rx = 0,
+    ry = 0,
+    rz = 0,
+  ): void => {
+    TMP_PART_POS.set(x, y, z);
+    TMP_PART_EULER.set(rx, ry, rz);
+    TMP_PART_QUAT.setFromEuler(TMP_PART_EULER);
+    TMP_PART_MATRIX.compose(TMP_PART_POS, TMP_PART_QUAT, TMP_PART_SCALE);
+    geom.applyMatrix4(TMP_PART_MATRIX);
+
+    let list = buckets.get(matKey);
+    if (!list) {
+      list = [];
+      buckets.set(matKey, list);
     }
-    return m;
+    list.push(geom);
   };
 
   const muzzlePosition = new THREE.Vector3(0, 0.05, -0.5);
@@ -89,50 +110,34 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
   switch (weaponId) {
     case 'ak47': {
       // Stamped steel receiver + dust cover
-      group.add(makePart(new THREE.BoxGeometry(0.048, 0.068, 0.26), getMat('darkSteel'), 0, 0.032, -0.06));
-      group.add(makePart(new THREE.BoxGeometry(0.042, 0.022, 0.24), getMat('gunmetal'), 0, 0.072, -0.055));
+      addPart(new THREE.BoxGeometry(0.048, 0.068, 0.26), 'darkSteel', 0, 0.032, -0.06);
+      addPart(new THREE.BoxGeometry(0.042, 0.022, 0.24), 'gunmetal', 0, 0.072, -0.055);
 
       // Wooden buttstock angled slightly down
-      group.add(makePart(new THREE.BoxGeometry(0.044, 0.068, 0.22), getMat('wood'), 0, 0.008, 0.17, 0.12, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.046, 0.09, 0.024), getMat('matteBlack'), 0, -0.006, 0.275));
+      addPart(new THREE.BoxGeometry(0.044, 0.068, 0.22), 'wood', 0, 0.008, 0.17, 0.12, 0, 0);
+      addPart(new THREE.BoxGeometry(0.046, 0.09, 0.024), 'matteBlack', 0, -0.006, 0.275);
 
       // Wooden pistol grip
-      group.add(makePart(new THREE.BoxGeometry(0.036, 0.11, 0.044), getMat('woodDark'), 0, -0.048, 0.03, 0.28, 0, 0));
+      addPart(new THREE.BoxGeometry(0.036, 0.11, 0.044), 'woodDark', 0, -0.048, 0.03, 0.28, 0, 0);
 
       // Wooden upper & lower handguard
-      group.add(makePart(new THREE.BoxGeometry(0.046, 0.044, 0.19), getMat('wood'), 0, 0.022, -0.28));
-      group.add(makePart(new THREE.BoxGeometry(0.04, 0.028, 0.16), getMat('woodDark'), 0, 0.055, -0.27));
+      addPart(new THREE.BoxGeometry(0.046, 0.044, 0.19), 'wood', 0, 0.022, -0.28);
+      addPart(new THREE.BoxGeometry(0.04, 0.028, 0.16), 'woodDark', 0, 0.055, -0.27);
 
       // Gas tube + exposed steel barrel + slant muzzle brake
-      const barrel = makePart(
-        new THREE.CylinderGeometry(0.011, 0.011, 0.26, 8),
-        getMat('darkSteel'),
-        0,
-        0.042,
-        -0.48,
-        Math.PI / 2,
-      );
-      group.add(barrel);
-      const gasTube = makePart(
-        new THREE.CylinderGeometry(0.0085, 0.0085, 0.16, 8),
-        getMat('gunmetal'),
-        0,
-        0.066,
-        -0.36,
-        Math.PI / 2,
-      );
-      group.add(gasTube);
+      addPart(new THREE.CylinderGeometry(0.011, 0.011, 0.26, 8), 'darkSteel', 0, 0.042, -0.48, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.0085, 0.0085, 0.16, 8), 'gunmetal', 0, 0.066, -0.36, Math.PI / 2);
       // Front sight post
-      group.add(makePart(new THREE.BoxGeometry(0.018, 0.044, 0.018), getMat('darkSteel'), 0, 0.068, -0.54));
-      group.add(makePart(new THREE.CylinderGeometry(0.013, 0.012, 0.045, 8), getMat('gunmetal'), 0, 0.042, -0.615, Math.PI / 2));
+      addPart(new THREE.BoxGeometry(0.018, 0.044, 0.018), 'darkSteel', 0, 0.068, -0.54);
+      addPart(new THREE.CylinderGeometry(0.013, 0.012, 0.045, 8), 'gunmetal', 0, 0.042, -0.615, Math.PI / 2);
 
       // Iconic curved banana magazine (3 angled segments)
-      group.add(makePart(new THREE.BoxGeometry(0.032, 0.085, 0.058), getMat('matteBlack'), 0, -0.036, -0.145, -0.18, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.031, 0.085, 0.056), getMat('matteBlack'), 0, -0.105, -0.168, -0.4, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.03, 0.075, 0.054), getMat('darkSteel'), 0, -0.165, -0.205, -0.62, 0, 0));
+      addPart(new THREE.BoxGeometry(0.032, 0.085, 0.058), 'matteBlack', 0, -0.036, -0.145, -0.18, 0, 0);
+      addPart(new THREE.BoxGeometry(0.031, 0.085, 0.056), 'matteBlack', 0, -0.105, -0.168, -0.4, 0, 0);
+      addPart(new THREE.BoxGeometry(0.03, 0.075, 0.054), 'darkSteel', 0, -0.165, -0.205, -0.62, 0, 0);
 
       // Charging handle on right
-      group.add(makePart(new THREE.BoxGeometry(0.028, 0.014, 0.02), getMat('gunmetal'), 0.032, 0.054, -0.1));
+      addPart(new THREE.BoxGeometry(0.028, 0.014, 0.02), 'gunmetal', 0.032, 0.054, -0.1);
 
       muzzlePosition.set(0, 0.042, -0.64);
       break;
@@ -140,31 +145,31 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'm4a1': {
       // Matte black upper & lower receiver
-      group.add(makePart(new THREE.BoxGeometry(0.048, 0.072, 0.25), getMat('matteBlack'), 0, 0.032, -0.06));
+      addPart(new THREE.BoxGeometry(0.048, 0.072, 0.25), 'matteBlack', 0, 0.032, -0.06);
       // Top picatinny tactical rail + flip sights
-      group.add(makePart(new THREE.BoxGeometry(0.028, 0.016, 0.38), getMat('darkSteel'), 0, 0.074, -0.15));
-      group.add(makePart(new THREE.BoxGeometry(0.026, 0.032, 0.024), getMat('gunmetal'), 0, 0.09, 0.01));
-      group.add(makePart(new THREE.BoxGeometry(0.016, 0.036, 0.02), getMat('gunmetal'), 0, 0.092, -0.4));
+      addPart(new THREE.BoxGeometry(0.028, 0.016, 0.38), 'darkSteel', 0, 0.074, -0.15);
+      addPart(new THREE.BoxGeometry(0.026, 0.032, 0.024), 'gunmetal', 0, 0.09, 0.01);
+      addPart(new THREE.BoxGeometry(0.016, 0.036, 0.02), 'gunmetal', 0, 0.092, -0.4);
 
       // Collapsible buffer tube & tactical stock
-      group.add(makePart(new THREE.CylinderGeometry(0.016, 0.016, 0.21, 8), getMat('darkSteel'), 0, 0.044, 0.16, Math.PI / 2));
-      group.add(makePart(new THREE.BoxGeometry(0.042, 0.1, 0.11), getMat('matteBlack'), 0, 0.015, 0.23));
+      addPart(new THREE.CylinderGeometry(0.016, 0.016, 0.21, 8), 'darkSteel', 0, 0.044, 0.16, Math.PI / 2);
+      addPart(new THREE.BoxGeometry(0.042, 0.1, 0.11), 'matteBlack', 0, 0.015, 0.23);
 
       // Ergonomic grip
-      group.add(makePart(new THREE.BoxGeometry(0.036, 0.105, 0.042), getMat('matteBlack'), 0, -0.048, 0.02, 0.24, 0, 0));
+      addPart(new THREE.BoxGeometry(0.036, 0.105, 0.042), 'matteBlack', 0, -0.048, 0.02, 0.24, 0, 0);
 
       // Tactical vented quad handguard
-      group.add(makePart(new THREE.BoxGeometry(0.046, 0.052, 0.23), getMat('darkSteel'), 0, 0.038, -0.3));
+      addPart(new THREE.BoxGeometry(0.046, 0.052, 0.23), 'darkSteel', 0, 0.038, -0.3);
       // Side rail strips
-      group.add(makePart(new THREE.BoxGeometry(0.054, 0.016, 0.2), getMat('gunmetal'), 0, 0.038, -0.3));
+      addPart(new THREE.BoxGeometry(0.054, 0.016, 0.2), 'gunmetal', 0, 0.038, -0.3);
 
       // Straight tactical magazine
-      group.add(makePart(new THREE.BoxGeometry(0.03, 0.155, 0.056), getMat('gunmetal'), 0, -0.07, -0.14, -0.08, 0, 0));
+      addPart(new THREE.BoxGeometry(0.03, 0.155, 0.056), 'gunmetal', 0, -0.07, -0.14, -0.08, 0, 0);
 
       // Exposed barrel neck + iconic cylindrical suppressor
-      group.add(makePart(new THREE.CylinderGeometry(0.011, 0.011, 0.08, 8), getMat('darkSteel'), 0, 0.042, -0.45, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.02, 0.02, 0.22, 12), getMat('matteBlack'), 0, 0.042, -0.59, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.021, 0.021, 0.02, 12), getMat('gunmetal'), 0, 0.042, -0.49, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.011, 0.011, 0.08, 8), 'darkSteel', 0, 0.042, -0.45, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.02, 0.02, 0.22, 12), 'matteBlack', 0, 0.042, -0.59, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.021, 0.021, 0.02, 12), 'gunmetal', 0, 0.042, -0.49, Math.PI / 2);
 
       muzzlePosition.set(0, 0.042, -0.71);
       break;
@@ -172,40 +177,40 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'awp': {
       // Signature olive-drab chassis + thumbhole buttstock
-      group.add(makePart(new THREE.BoxGeometry(0.052, 0.068, 0.48), getMat('olive'), 0, 0.02, -0.15));
-      group.add(makePart(new THREE.BoxGeometry(0.048, 0.095, 0.22), getMat('olive'), 0, 0.002, 0.18));
+      addPart(new THREE.BoxGeometry(0.052, 0.068, 0.48), 'olive', 0, 0.02, -0.15);
+      addPart(new THREE.BoxGeometry(0.048, 0.095, 0.22), 'olive', 0, 0.002, 0.18);
       // Cheek rest + black buttpad
-      group.add(makePart(new THREE.BoxGeometry(0.05, 0.024, 0.11), getMat('matteBlack'), 0, 0.056, 0.17));
-      group.add(makePart(new THREE.BoxGeometry(0.05, 0.098, 0.022), getMat('matteBlack'), 0, 0.002, 0.295));
+      addPart(new THREE.BoxGeometry(0.05, 0.024, 0.11), 'matteBlack', 0, 0.056, 0.17);
+      addPart(new THREE.BoxGeometry(0.05, 0.098, 0.022), 'matteBlack', 0, 0.002, 0.295);
       // Grip & box magazine
-      group.add(makePart(new THREE.BoxGeometry(0.038, 0.105, 0.044), getMat('olive'), 0, -0.046, 0.035, 0.22, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.034, 0.07, 0.07), getMat('matteBlack'), 0, -0.032, -0.12));
+      addPart(new THREE.BoxGeometry(0.038, 0.105, 0.044), 'olive', 0, -0.046, 0.035, 0.22, 0, 0);
+      addPart(new THREE.BoxGeometry(0.034, 0.07, 0.07), 'matteBlack', 0, -0.032, -0.12);
 
       // Bolt-action steel receiver & bolt handle on right
-      group.add(makePart(new THREE.BoxGeometry(0.044, 0.034, 0.24), getMat('darkSteel'), 0, 0.06, -0.07));
-      group.add(makePart(new THREE.CylinderGeometry(0.007, 0.007, 0.055, 8), getMat('gunmetal'), 0.034, 0.06, -0.02, 0, 0, Math.PI / 2));
-      group.add(makePart(new THREE.SphereGeometry(0.012, 8, 8), getMat('matteBlack'), 0.062, 0.058, -0.02));
+      addPart(new THREE.BoxGeometry(0.044, 0.034, 0.24), 'darkSteel', 0, 0.06, -0.07);
+      addPart(new THREE.CylinderGeometry(0.007, 0.007, 0.055, 8), 'gunmetal', 0.034, 0.06, -0.02, 0, 0, Math.PI / 2);
+      addPart(new THREE.SphereGeometry(0.012, 8, 8), 'matteBlack', 0.062, 0.058, -0.02);
 
       // Long fluted sniper barrel + heavy muzzle brake
-      group.add(makePart(new THREE.CylinderGeometry(0.013, 0.016, 0.48, 10), getMat('darkSteel'), 0, 0.052, -0.61, Math.PI / 2));
-      group.add(makePart(new THREE.BoxGeometry(0.034, 0.03, 0.065), getMat('gunmetal'), 0, 0.052, -0.855));
+      addPart(new THREE.CylinderGeometry(0.013, 0.016, 0.48, 10), 'darkSteel', 0, 0.052, -0.61, Math.PI / 2);
+      addPart(new THREE.BoxGeometry(0.034, 0.03, 0.065), 'gunmetal', 0, 0.052, -0.855);
 
       // Folded bipod legs beneath forend
-      group.add(makePart(new THREE.CylinderGeometry(0.007, 0.007, 0.2, 6), getMat('matteBlack'), -0.022, -0.022, -0.44, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.007, 0.007, 0.2, 6), getMat('matteBlack'), 0.022, -0.022, -0.44, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.007, 0.007, 0.2, 6), 'matteBlack', -0.022, -0.022, -0.44, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.007, 0.007, 0.2, 6), 'matteBlack', 0.022, -0.022, -0.44, Math.PI / 2);
 
       // Tall telescopic sniper scope + mount rings + turrets + tinted lens
-      group.add(makePart(new THREE.BoxGeometry(0.026, 0.042, 0.02), getMat('matteBlack'), 0, 0.092, -0.04));
-      group.add(makePart(new THREE.BoxGeometry(0.026, 0.042, 0.02), getMat('matteBlack'), 0, 0.092, -0.18));
-      group.add(makePart(new THREE.CylinderGeometry(0.018, 0.018, 0.28, 12), getMat('matteBlack'), 0, 0.122, -0.11, Math.PI / 2));
+      addPart(new THREE.BoxGeometry(0.026, 0.042, 0.02), 'matteBlack', 0, 0.092, -0.04);
+      addPart(new THREE.BoxGeometry(0.026, 0.042, 0.02), 'matteBlack', 0, 0.092, -0.18);
+      addPart(new THREE.CylinderGeometry(0.018, 0.018, 0.28, 12), 'matteBlack', 0, 0.122, -0.11, Math.PI / 2);
       // Eyepiece bell (back) & wide objective bell (front)
-      group.add(makePart(new THREE.CylinderGeometry(0.024, 0.02, 0.06, 12), getMat('darkSteel'), 0, 0.122, 0.045, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.029, 0.02, 0.075, 12), getMat('darkSteel'), 0, 0.122, -0.275, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.025, 0.025, 0.008, 12), getMat('scopeLens'), 0, 0.122, -0.312, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.019, 0.019, 0.008, 12), getMat('scopeLens'), 0, 0.122, 0.075, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.024, 0.02, 0.06, 12), 'darkSteel', 0, 0.122, 0.045, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.029, 0.02, 0.075, 12), 'darkSteel', 0, 0.122, -0.275, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.025, 0.025, 0.008, 12), 'scopeLens', 0, 0.122, -0.312, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.019, 0.019, 0.008, 12), 'scopeLens', 0, 0.122, 0.075, Math.PI / 2);
       // Top & side scope turrets
-      group.add(makePart(new THREE.CylinderGeometry(0.009, 0.009, 0.024, 8), getMat('gunmetal'), 0, 0.146, -0.11));
-      group.add(makePart(new THREE.CylinderGeometry(0.009, 0.009, 0.024, 8), getMat('gunmetal'), 0.022, 0.122, -0.11, 0, 0, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.009, 0.009, 0.024, 8), 'gunmetal', 0, 0.146, -0.11);
+      addPart(new THREE.CylinderGeometry(0.009, 0.009, 0.024, 8), 'gunmetal', 0.022, 0.122, -0.11, 0, 0, Math.PI / 2);
 
       muzzlePosition.set(0, 0.052, -0.895);
       break;
@@ -213,17 +218,17 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'deagle': {
       // Heavy brushed-chrome Desert Eagle slide & chunky barrel shroud
-      group.add(makePart(new THREE.BoxGeometry(0.04, 0.052, 0.28), getMat('chrome'), 0, 0.048, -0.11));
+      addPart(new THREE.BoxGeometry(0.04, 0.052, 0.28), 'chrome', 0, 0.048, -0.11);
       // Top raised rail & sights
-      group.add(makePart(new THREE.BoxGeometry(0.022, 0.012, 0.24), getMat('gunmetal'), 0, 0.078, -0.11));
-      group.add(makePart(new THREE.BoxGeometry(0.014, 0.012, 0.014), getMat('matteBlack'), 0, 0.088, -0.235));
+      addPart(new THREE.BoxGeometry(0.022, 0.012, 0.24), 'gunmetal', 0, 0.078, -0.11);
+      addPart(new THREE.BoxGeometry(0.014, 0.012, 0.014), 'matteBlack', 0, 0.088, -0.235);
       // Lower chrome frame dust cover
-      group.add(makePart(new THREE.BoxGeometry(0.036, 0.026, 0.24), getMat('gunmetal'), 0, 0.012, -0.095));
+      addPart(new THREE.BoxGeometry(0.036, 0.026, 0.24), 'gunmetal', 0, 0.012, -0.095);
       // Dark textured grip
-      group.add(makePart(new THREE.BoxGeometry(0.037, 0.12, 0.054), getMat('matteBlack'), 0, -0.052, 0.012, 0.24, 0, 0));
+      addPart(new THREE.BoxGeometry(0.037, 0.12, 0.054), 'matteBlack', 0, -0.052, 0.012, 0.24, 0, 0);
       // Trigger guard & hammer
-      group.add(makePart(new THREE.BoxGeometry(0.018, 0.034, 0.056), getMat('darkSteel'), 0, -0.015, -0.052));
-      group.add(makePart(new THREE.BoxGeometry(0.014, 0.02, 0.018), getMat('darkSteel'), 0, 0.046, 0.036, -0.35, 0, 0));
+      addPart(new THREE.BoxGeometry(0.018, 0.034, 0.056), 'darkSteel', 0, -0.015, -0.052);
+      addPart(new THREE.BoxGeometry(0.014, 0.02, 0.018), 'darkSteel', 0, 0.046, 0.036, -0.35, 0, 0);
 
       muzzlePosition.set(0, 0.052, -0.26);
       break;
@@ -231,17 +236,17 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'usp': {
       // Compact matte black tactical pistol
-      group.add(makePart(new THREE.BoxGeometry(0.033, 0.04, 0.195), getMat('darkSteel'), 0, 0.045, -0.075));
-      group.add(makePart(new THREE.BoxGeometry(0.03, 0.022, 0.18), getMat('matteBlack'), 0, 0.016, -0.07));
+      addPart(new THREE.BoxGeometry(0.033, 0.04, 0.195), 'darkSteel', 0, 0.045, -0.075);
+      addPart(new THREE.BoxGeometry(0.03, 0.022, 0.18), 'matteBlack', 0, 0.016, -0.07);
       // Ejection port accent
-      group.add(makePart(new THREE.BoxGeometry(0.035, 0.014, 0.044), getMat('gunmetal'), 0, 0.052, -0.055));
+      addPart(new THREE.BoxGeometry(0.035, 0.014, 0.044), 'gunmetal', 0, 0.052, -0.055);
       // Grip
-      group.add(makePart(new THREE.BoxGeometry(0.031, 0.105, 0.044), getMat('matteBlack'), 0, -0.045, 0.005, 0.22, 0, 0));
+      addPart(new THREE.BoxGeometry(0.031, 0.105, 0.044), 'matteBlack', 0, -0.045, 0.005, 0.22, 0, 0);
       // Trigger guard
-      group.add(makePart(new THREE.BoxGeometry(0.016, 0.028, 0.046), getMat('matteBlack'), 0, -0.01, -0.052));
+      addPart(new THREE.BoxGeometry(0.016, 0.028, 0.046), 'matteBlack', 0, -0.01, -0.052);
       // Iconic cylindrical USP-S suppressor
-      group.add(makePart(new THREE.CylinderGeometry(0.016, 0.016, 0.175, 12), getMat('matteBlack'), 0, 0.045, -0.26, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.017, 0.017, 0.016, 12), getMat('gunmetal'), 0, 0.045, -0.18, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.016, 0.016, 0.175, 12), 'matteBlack', 0, 0.045, -0.26, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.017, 0.017, 0.016, 12), 'gunmetal', 0, 0.045, -0.18, Math.PI / 2);
 
       muzzlePosition.set(0, 0.045, -0.355);
       break;
@@ -249,16 +254,16 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'knife': {
       // Ergonomic dark combat handle
-      group.add(makePart(new THREE.CylinderGeometry(0.016, 0.019, 0.125, 8), getMat('matteBlack'), 0, -0.01, 0.0, Math.PI / 2 - 0.15));
+      addPart(new THREE.CylinderGeometry(0.016, 0.019, 0.125, 8), 'matteBlack', 0, -0.01, 0.0, Math.PI / 2 - 0.15);
       // Steel crossguard
-      group.add(makePart(new THREE.BoxGeometry(0.024, 0.064, 0.016), getMat('darkSteel'), 0, 0.004, -0.065));
+      addPart(new THREE.BoxGeometry(0.024, 0.064, 0.016), 'darkSteel', 0, 0.004, -0.065);
       // Pommel
-      group.add(makePart(new THREE.CylinderGeometry(0.018, 0.016, 0.018, 8), getMat('gunmetal'), 0, -0.02, 0.068, Math.PI / 2 - 0.15));
+      addPart(new THREE.CylinderGeometry(0.018, 0.016, 0.018, 8), 'gunmetal', 0, -0.02, 0.068, Math.PI / 2 - 0.15);
       // Sleek curved metallic combat blade (two angled tapering segments)
-      group.add(makePart(new THREE.BoxGeometry(0.007, 0.034, 0.125), getMat('chrome'), 0, 0.014, -0.132, -0.06, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.006, 0.024, 0.088), getMat('chrome'), 0, 0.028, -0.225, -0.28, 0, 0));
+      addPart(new THREE.BoxGeometry(0.007, 0.034, 0.125), 'chrome', 0, 0.014, -0.132, -0.06, 0, 0);
+      addPart(new THREE.BoxGeometry(0.006, 0.024, 0.088), 'chrome', 0, 0.028, -0.225, -0.28, 0, 0);
       // Dark fuller groove along spine
-      group.add(makePart(new THREE.BoxGeometry(0.009, 0.009, 0.105), getMat('gunmetal'), 0, 0.024, -0.13, -0.06, 0, 0));
+      addPart(new THREE.BoxGeometry(0.009, 0.009, 0.105), 'gunmetal', 0, 0.024, -0.13, -0.06, 0, 0);
 
       muzzlePosition.set(0, 0.036, -0.27);
       break;
@@ -266,18 +271,18 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'he': {
       // Olive grooved frag grenade body
-      group.add(makePart(new THREE.SphereGeometry(0.046, 12, 10), getMat('olive'), 0, 0.01, 0));
+      addPart(new THREE.SphereGeometry(0.046, 12, 10), 'olive', 0, 0.01, 0);
       // Horizontal segmentation grooves
-      group.add(makePart(new THREE.TorusGeometry(0.045, 0.004, 6, 14), getMat('matteBlack'), 0, 0.026, 0, Math.PI / 2));
-      group.add(makePart(new THREE.TorusGeometry(0.047, 0.004, 6, 14), getMat('matteBlack'), 0, 0.01, 0, Math.PI / 2));
-      group.add(makePart(new THREE.TorusGeometry(0.044, 0.004, 6, 14), getMat('matteBlack'), 0, -0.006, 0, Math.PI / 2));
+      addPart(new THREE.TorusGeometry(0.045, 0.004, 6, 14), 'matteBlack', 0, 0.026, 0, Math.PI / 2);
+      addPart(new THREE.TorusGeometry(0.047, 0.004, 6, 14), 'matteBlack', 0, 0.01, 0, Math.PI / 2);
+      addPart(new THREE.TorusGeometry(0.044, 0.004, 6, 14), 'matteBlack', 0, -0.006, 0, Math.PI / 2);
       // Brass fuse cap
-      group.add(makePart(new THREE.CylinderGeometry(0.016, 0.02, 0.03, 10), getMat('brass'), 0, 0.062, 0));
+      addPart(new THREE.CylinderGeometry(0.016, 0.02, 0.03, 10), 'brass', 0, 0.062, 0);
       // Steel safety spoon lever
-      group.add(makePart(new THREE.BoxGeometry(0.014, 0.068, 0.012), getMat('gunmetal'), 0.038, 0.03, 0, 0, 0, -0.22));
-      group.add(makePart(new THREE.BoxGeometry(0.038, 0.01, 0.014), getMat('gunmetal'), 0.015, 0.072, 0));
+      addPart(new THREE.BoxGeometry(0.014, 0.068, 0.012), 'gunmetal', 0.038, 0.03, 0, 0, 0, -0.22);
+      addPart(new THREE.BoxGeometry(0.038, 0.01, 0.014), 'gunmetal', 0.015, 0.072, 0);
       // Pull-ring pin
-      group.add(makePart(new THREE.TorusGeometry(0.015, 0.003, 6, 12), getMat('chrome'), -0.024, 0.068, 0, 0, Math.PI / 2));
+      addPart(new THREE.TorusGeometry(0.015, 0.003, 6, 12), 'chrome', -0.024, 0.068, 0, 0, Math.PI / 2);
 
       muzzlePosition.set(0, 0.06, -0.05);
       break;
@@ -285,16 +290,16 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'flash': {
       // Cylindrical metallic stun grenade canister with bright blue identification stripe
-      group.add(makePart(new THREE.CylinderGeometry(0.034, 0.034, 0.118, 14), getMat('gunmetal'), 0, 0.005, 0));
-      group.add(makePart(new THREE.CylinderGeometry(0.0355, 0.0355, 0.026, 14), getMat('blueStripe'), 0, 0.005, 0));
+      addPart(new THREE.CylinderGeometry(0.034, 0.034, 0.118, 14), 'gunmetal', 0, 0.005, 0);
+      addPart(new THREE.CylinderGeometry(0.0355, 0.0355, 0.026, 14), 'blueStripe', 0, 0.005, 0);
       // Top & bottom perforated dark rims
-      group.add(makePart(new THREE.CylinderGeometry(0.036, 0.036, 0.018, 14), getMat('matteBlack'), 0, 0.055, 0));
-      group.add(makePart(new THREE.CylinderGeometry(0.036, 0.036, 0.018, 14), getMat('matteBlack'), 0, -0.046, 0));
+      addPart(new THREE.CylinderGeometry(0.036, 0.036, 0.018, 14), 'matteBlack', 0, 0.055, 0);
+      addPart(new THREE.CylinderGeometry(0.036, 0.036, 0.018, 14), 'matteBlack', 0, -0.046, 0);
       // Fuse head, safety lever, silver pin ring
-      group.add(makePart(new THREE.CylinderGeometry(0.014, 0.018, 0.024, 10), getMat('chrome'), 0, 0.072, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.012, 0.072, 0.01), getMat('darkSteel'), 0.036, 0.036, 0, 0, 0, -0.14));
-      group.add(makePart(new THREE.BoxGeometry(0.036, 0.009, 0.012), getMat('darkSteel'), 0.015, 0.078, 0));
-      group.add(makePart(new THREE.TorusGeometry(0.014, 0.003, 6, 12), getMat('chrome'), -0.022, 0.076, 0, 0, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.014, 0.018, 0.024, 10), 'chrome', 0, 0.072, 0);
+      addPart(new THREE.BoxGeometry(0.012, 0.072, 0.01), 'darkSteel', 0.036, 0.036, 0, 0, 0, -0.14);
+      addPart(new THREE.BoxGeometry(0.036, 0.009, 0.012), 'darkSteel', 0.015, 0.078, 0);
+      addPart(new THREE.TorusGeometry(0.014, 0.003, 6, 12), 'chrome', -0.022, 0.076, 0, 0, Math.PI / 2);
 
       muzzlePosition.set(0, 0.06, -0.05);
       break;
@@ -302,23 +307,23 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'mp5': {
       // Compact suppressed SMG receiver (MP5-SD)
-      group.add(makePart(new THREE.BoxGeometry(0.044, 0.064, 0.23), getMat('darkSteel'), 0, 0.032, -0.06));
-      group.add(makePart(new THREE.BoxGeometry(0.038, 0.02, 0.21), getMat('gunmetal'), 0, 0.068, -0.06));
+      addPart(new THREE.BoxGeometry(0.044, 0.064, 0.23), 'darkSteel', 0, 0.032, -0.06);
+      addPart(new THREE.BoxGeometry(0.038, 0.02, 0.21), 'gunmetal', 0, 0.068, -0.06);
       // HK drum rear sight + hooded front sight
-      group.add(makePart(new THREE.CylinderGeometry(0.013, 0.013, 0.018, 8), getMat('gunmetal'), 0, 0.084, 0.015));
-      group.add(makePart(new THREE.BoxGeometry(0.018, 0.03, 0.016), getMat('gunmetal'), 0, 0.08, -0.34));
+      addPart(new THREE.CylinderGeometry(0.013, 0.013, 0.018, 8), 'gunmetal', 0, 0.084, 0.015);
+      addPart(new THREE.BoxGeometry(0.018, 0.03, 0.016), 'gunmetal', 0, 0.08, -0.34);
       // Retractable twin-rail wire stock
-      group.add(makePart(new THREE.CylinderGeometry(0.006, 0.006, 0.2, 6), getMat('gunmetal'), -0.018, 0.042, 0.15, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.006, 0.006, 0.2, 6), getMat('gunmetal'), 0.018, 0.042, 0.15, Math.PI / 2));
-      group.add(makePart(new THREE.BoxGeometry(0.042, 0.088, 0.024), getMat('matteBlack'), 0, 0.014, 0.25));
+      addPart(new THREE.CylinderGeometry(0.006, 0.006, 0.2, 6), 'gunmetal', -0.018, 0.042, 0.15, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.006, 0.006, 0.2, 6), 'gunmetal', 0.018, 0.042, 0.15, Math.PI / 2);
+      addPart(new THREE.BoxGeometry(0.042, 0.088, 0.024), 'matteBlack', 0, 0.014, 0.25);
       // Pistol grip
-      group.add(makePart(new THREE.BoxGeometry(0.034, 0.1, 0.04), getMat('matteBlack'), 0, -0.046, 0.025, 0.24, 0, 0));
+      addPart(new THREE.BoxGeometry(0.034, 0.1, 0.04), 'matteBlack', 0, -0.046, 0.025, 0.24, 0, 0);
       // Iconic thick ribbed integrated SD suppressor shroud + muzzle tip
-      group.add(makePart(new THREE.CylinderGeometry(0.024, 0.024, 0.25, 12), getMat('matteBlack'), 0, 0.038, -0.3, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.02, 0.02, 0.14, 12), getMat('darkSteel'), 0, 0.038, -0.49, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.024, 0.024, 0.25, 12), 'matteBlack', 0, 0.038, -0.3, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.02, 0.02, 0.14, 12), 'darkSteel', 0, 0.038, -0.49, Math.PI / 2);
       // Slim forward-curving SMG banana magazine
-      group.add(makePart(new THREE.BoxGeometry(0.024, 0.095, 0.034), getMat('darkSteel'), 0, -0.04, -0.145, -0.14, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.023, 0.095, 0.032), getMat('gunmetal'), 0, -0.125, -0.168, -0.34, 0, 0));
+      addPart(new THREE.BoxGeometry(0.024, 0.095, 0.034), 'darkSteel', 0, -0.04, -0.145, -0.14, 0, 0);
+      addPart(new THREE.BoxGeometry(0.023, 0.095, 0.032), 'gunmetal', 0, -0.125, -0.168, -0.34, 0, 0);
 
       muzzlePosition.set(0, 0.038, -0.57);
       break;
@@ -326,20 +331,20 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'p90': {
       // Futuristic bullpup polymer body with rear butt + forward thumbhole ring grip
-      group.add(makePart(new THREE.BoxGeometry(0.056, 0.115, 0.28), getMat('matteBlack'), 0, 0.01, 0.08));
-      group.add(makePart(new THREE.BoxGeometry(0.052, 0.072, 0.24), getMat('darkSteel'), 0, 0.026, -0.17));
+      addPart(new THREE.BoxGeometry(0.056, 0.115, 0.28), 'matteBlack', 0, 0.01, 0.08);
+      addPart(new THREE.BoxGeometry(0.052, 0.072, 0.24), 'darkSteel', 0, 0.026, -0.17);
       // Integrated bullpup grip & forward ring guard
-      group.add(makePart(new THREE.BoxGeometry(0.042, 0.095, 0.048), getMat('matteBlack'), 0, -0.052, -0.06, 0.18, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.044, 0.082, 0.038), getMat('matteBlack'), 0, -0.046, -0.25, -0.2, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.044, 0.02, 0.22), getMat('darkSteel'), 0, -0.088, -0.15));
+      addPart(new THREE.BoxGeometry(0.042, 0.095, 0.048), 'matteBlack', 0, -0.052, -0.06, 0.18, 0, 0);
+      addPart(new THREE.BoxGeometry(0.044, 0.082, 0.038), 'matteBlack', 0, -0.046, -0.25, -0.2, 0, 0);
+      addPart(new THREE.BoxGeometry(0.044, 0.02, 0.22), 'darkSteel', 0, -0.088, -0.15);
       // Iconic top-mounted horizontal translucent 50-round magazine + inner brass strip
-      group.add(makePart(new THREE.BoxGeometry(0.048, 0.028, 0.34), getMat('p90Mag'), 0, 0.078, -0.06));
-      group.add(makePart(new THREE.BoxGeometry(0.032, 0.012, 0.29), getMat('brass'), 0, 0.078, -0.06));
+      addPart(new THREE.BoxGeometry(0.048, 0.028, 0.34), 'p90Mag', 0, 0.078, -0.06);
+      addPart(new THREE.BoxGeometry(0.032, 0.012, 0.29), 'brass', 0, 0.078, -0.06);
       // Elevated top rail & holographic reflex housing
-      group.add(makePart(new THREE.BoxGeometry(0.036, 0.044, 0.095), getMat('gunmetal'), 0, 0.106, -0.22));
-      group.add(makePart(new THREE.BoxGeometry(0.024, 0.022, 0.018), getMat('scopeLens'), 0, 0.114, -0.22));
+      addPart(new THREE.BoxGeometry(0.036, 0.044, 0.095), 'gunmetal', 0, 0.106, -0.22);
+      addPart(new THREE.BoxGeometry(0.024, 0.022, 0.018), 'scopeLens', 0, 0.114, -0.22);
       // Short compact bullpup muzzle
-      group.add(makePart(new THREE.CylinderGeometry(0.014, 0.016, 0.12, 10), getMat('gunmetal'), 0, 0.036, -0.35, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.014, 0.016, 0.12, 10), 'gunmetal', 0, 0.036, -0.35, Math.PI / 2);
 
       muzzlePosition.set(0, 0.036, -0.43);
       break;
@@ -347,19 +352,19 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'nova': {
       // Classic pump-action shotgun receiver
-      group.add(makePart(new THREE.BoxGeometry(0.048, 0.07, 0.26), getMat('darkSteel'), 0, 0.03, -0.05));
+      addPart(new THREE.BoxGeometry(0.048, 0.07, 0.26), 'darkSteel', 0, 0.03, -0.05);
       // Angled wooden shotgun buttstock & grip neck
-      group.add(makePart(new THREE.BoxGeometry(0.044, 0.082, 0.25), getMat('wood'), 0, -0.008, 0.18, 0.18, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.046, 0.098, 0.024), getMat('matteBlack'), 0, -0.025, 0.305));
-      group.add(makePart(new THREE.BoxGeometry(0.038, 0.062, 0.09), getMat('woodDark'), 0, -0.02, 0.05, 0.32, 0, 0));
+      addPart(new THREE.BoxGeometry(0.044, 0.082, 0.25), 'wood', 0, -0.008, 0.18, 0.18, 0, 0);
+      addPart(new THREE.BoxGeometry(0.046, 0.098, 0.024), 'matteBlack', 0, -0.025, 0.305);
+      addPart(new THREE.BoxGeometry(0.038, 0.062, 0.09), 'woodDark', 0, -0.02, 0.05, 0.32, 0, 0);
       // Long upper barrel + parallel full-length under-barrel tubular magazine
-      group.add(makePart(new THREE.CylinderGeometry(0.015, 0.016, 0.58, 10), getMat('gunmetal'), 0, 0.052, -0.46, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.013, 0.013, 0.48, 10), getMat('darkSteel'), 0, 0.02, -0.41, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.015, 0.016, 0.58, 10), 'gunmetal', 0, 0.052, -0.46, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.013, 0.013, 0.48, 10), 'darkSteel', 0, 0.02, -0.41, Math.PI / 2);
       // Chunky ribbed pump-action forend wrapping mag tube
-      group.add(makePart(new THREE.BoxGeometry(0.05, 0.05, 0.21), getMat('matteBlack'), 0, 0.018, -0.34));
-      group.add(makePart(new THREE.BoxGeometry(0.054, 0.044, 0.16), getMat('darkSteel'), 0, 0.018, -0.34));
+      addPart(new THREE.BoxGeometry(0.05, 0.05, 0.21), 'matteBlack', 0, 0.018, -0.34);
+      addPart(new THREE.BoxGeometry(0.054, 0.044, 0.16), 'darkSteel', 0, 0.018, -0.34);
       // Brass bead front sight
-      group.add(makePart(new THREE.SphereGeometry(0.007, 6, 6), getMat('brass'), 0, 0.07, -0.73));
+      addPart(new THREE.SphereGeometry(0.007, 6, 6), 'brass', 0, 0.07, -0.73);
 
       muzzlePosition.set(0, 0.052, -0.77);
       break;
@@ -367,20 +372,20 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'xm1014': {
       // Tactical auto-shotgun (Benelli M4 style)
-      group.add(makePart(new THREE.BoxGeometry(0.05, 0.072, 0.27), getMat('matteBlack'), 0, 0.032, -0.05));
+      addPart(new THREE.BoxGeometry(0.05, 0.072, 0.27), 'matteBlack', 0, 0.032, -0.05);
       // Top picatinny rail & ghost-ring tactical sights
-      group.add(makePart(new THREE.BoxGeometry(0.028, 0.016, 0.24), getMat('gunmetal'), 0, 0.074, -0.06));
-      group.add(makePart(new THREE.BoxGeometry(0.022, 0.024, 0.016), getMat('darkSteel'), 0, 0.088, 0.02));
-      group.add(makePart(new THREE.BoxGeometry(0.018, 0.028, 0.016), getMat('darkSteel'), 0, 0.086, -0.66));
+      addPart(new THREE.BoxGeometry(0.028, 0.016, 0.24), 'gunmetal', 0, 0.074, -0.06);
+      addPart(new THREE.BoxGeometry(0.022, 0.024, 0.016), 'darkSteel', 0, 0.088, 0.02);
+      addPart(new THREE.BoxGeometry(0.018, 0.028, 0.016), 'darkSteel', 0, 0.086, -0.66);
       // Collapsible tactical stock + pistol grip
-      group.add(makePart(new THREE.CylinderGeometry(0.016, 0.016, 0.22, 8), getMat('gunmetal'), 0, 0.036, 0.17, Math.PI / 2));
-      group.add(makePart(new THREE.BoxGeometry(0.044, 0.105, 0.1), getMat('matteBlack'), 0, 0.004, 0.24));
-      group.add(makePart(new THREE.BoxGeometry(0.036, 0.105, 0.044), getMat('matteBlack'), 0, -0.048, 0.03, 0.25, 0, 0));
+      addPart(new THREE.CylinderGeometry(0.016, 0.016, 0.22, 8), 'gunmetal', 0, 0.036, 0.17, Math.PI / 2);
+      addPart(new THREE.BoxGeometry(0.044, 0.105, 0.1), 'matteBlack', 0, 0.004, 0.24);
+      addPart(new THREE.BoxGeometry(0.036, 0.105, 0.044), 'matteBlack', 0, -0.048, 0.03, 0.25, 0, 0);
       // Stout twin upper barrel + lower mag tube + tactical ribbed handguard
-      group.add(makePart(new THREE.CylinderGeometry(0.016, 0.017, 0.52, 10), getMat('darkSteel'), 0, 0.052, -0.44, Math.PI / 2));
-      group.add(makePart(new THREE.CylinderGeometry(0.014, 0.014, 0.44, 10), getMat('gunmetal'), 0, 0.02, -0.4, Math.PI / 2));
-      group.add(makePart(new THREE.BoxGeometry(0.054, 0.058, 0.24), getMat('darkSteel'), 0, 0.026, -0.32));
-      group.add(makePart(new THREE.BoxGeometry(0.058, 0.016, 0.2), getMat('gunmetal'), 0, 0.032, -0.32));
+      addPart(new THREE.CylinderGeometry(0.016, 0.017, 0.52, 10), 'darkSteel', 0, 0.052, -0.44, Math.PI / 2);
+      addPart(new THREE.CylinderGeometry(0.014, 0.014, 0.44, 10), 'gunmetal', 0, 0.02, -0.4, Math.PI / 2);
+      addPart(new THREE.BoxGeometry(0.054, 0.058, 0.24), 'darkSteel', 0, 0.026, -0.32);
+      addPart(new THREE.BoxGeometry(0.058, 0.016, 0.2), 'gunmetal', 0, 0.032, -0.32);
 
       muzzlePosition.set(0, 0.052, -0.72);
       break;
@@ -388,15 +393,15 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'smoke': {
       // Tactical gray cylindrical smoke canister with emerald-green band
-      group.add(makePart(new THREE.CylinderGeometry(0.036, 0.036, 0.128, 14), getMat('chrome'), 0, 0.005, 0));
-      group.add(makePart(new THREE.CylinderGeometry(0.0375, 0.0375, 0.03, 14), getMat('greenStripe'), 0, 0.008, 0));
-      group.add(makePart(new THREE.CylinderGeometry(0.037, 0.037, 0.016, 14), getMat('darkSteel'), 0, 0.06, 0));
-      group.add(makePart(new THREE.CylinderGeometry(0.037, 0.037, 0.016, 14), getMat('darkSteel'), 0, -0.05, 0));
+      addPart(new THREE.CylinderGeometry(0.036, 0.036, 0.128, 14), 'chrome', 0, 0.005, 0);
+      addPart(new THREE.CylinderGeometry(0.0375, 0.0375, 0.03, 14), 'greenStripe', 0, 0.008, 0);
+      addPart(new THREE.CylinderGeometry(0.037, 0.037, 0.016, 14), 'darkSteel', 0, 0.06, 0);
+      addPart(new THREE.CylinderGeometry(0.037, 0.037, 0.016, 14), 'darkSteel', 0, -0.05, 0);
       // Fuse head, safety spoon, silver pull-ring
-      group.add(makePart(new THREE.CylinderGeometry(0.014, 0.018, 0.024, 10), getMat('gunmetal'), 0, 0.076, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.012, 0.075, 0.01), getMat('darkSteel'), 0.038, 0.038, 0, 0, 0, -0.14));
-      group.add(makePart(new THREE.BoxGeometry(0.038, 0.009, 0.012), getMat('darkSteel'), 0.016, 0.082, 0));
-      group.add(makePart(new THREE.TorusGeometry(0.014, 0.003, 6, 12), getMat('chrome'), -0.022, 0.078, 0, 0, Math.PI / 2));
+      addPart(new THREE.CylinderGeometry(0.014, 0.018, 0.024, 10), 'gunmetal', 0, 0.076, 0);
+      addPart(new THREE.BoxGeometry(0.012, 0.075, 0.01), 'darkSteel', 0.038, 0.038, 0, 0, 0, -0.14);
+      addPart(new THREE.BoxGeometry(0.038, 0.009, 0.012), 'darkSteel', 0.016, 0.082, 0);
+      addPart(new THREE.TorusGeometry(0.014, 0.003, 6, 12), 'chrome', -0.022, 0.078, 0, 0, Math.PI / 2);
 
       muzzlePosition.set(0, 0.06, -0.05);
       break;
@@ -404,38 +409,93 @@ export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
 
     case 'c4': {
       // Olive-tan molded C4 explosive satchel brick with straps, keypad, screen, wires & red LED
-      group.add(makePart(new THREE.BoxGeometry(0.18, 0.058, 0.135), getMat('c4Pack'), 0, 0, 0));
+      addPart(new THREE.BoxGeometry(0.18, 0.058, 0.135), 'c4Pack', 0, 0, 0);
       // Heavy black binding straps wrapping brick
-      group.add(makePart(new THREE.BoxGeometry(0.022, 0.064, 0.14), getMat('matteBlack'), -0.058, 0, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.022, 0.064, 0.14), getMat('matteBlack'), 0.058, 0, 0));
+      addPart(new THREE.BoxGeometry(0.022, 0.064, 0.14), 'matteBlack', -0.058, 0, 0);
+      addPart(new THREE.BoxGeometry(0.022, 0.064, 0.14), 'matteBlack', 0.058, 0, 0);
       // Embedded metallic keypad housing + glowing green LCD display
-      group.add(makePart(new THREE.BoxGeometry(0.088, 0.018, 0.098), getMat('darkSteel'), 0.005, 0.034, 0.004));
-      group.add(makePart(new THREE.BoxGeometry(0.068, 0.006, 0.026), getMat('lcdScreen'), 0.005, 0.044, -0.026));
+      addPart(new THREE.BoxGeometry(0.088, 0.018, 0.098), 'darkSteel', 0.005, 0.034, 0.004);
+      addPart(new THREE.BoxGeometry(0.068, 0.006, 0.026), 'lcdScreen', 0.005, 0.044, -0.026);
       // Mini keypad buttons grid (3x3)
       for (let r = 0; r < 3; r++) {
         for (let c = 0; c < 3; c++) {
-          group.add(
-            makePart(
-              new THREE.BoxGeometry(0.014, 0.006, 0.012),
-              getMat('chrome'),
-              -0.015 + c * 0.02,
-              0.044,
-              0.004 + r * 0.017,
-            ),
+          addPart(
+            new THREE.BoxGeometry(0.014, 0.006, 0.012),
+            'chrome',
+            -0.015 + c * 0.02,
+            0.044,
+            0.004 + r * 0.017,
           );
         }
       }
       // Coiled detonator wire + armed red LED
-      group.add(makePart(new THREE.BoxGeometry(0.06, 0.012, 0.012), getMat('wireRed'), -0.032, 0.036, -0.048, 0, 0.3, 0));
-      group.add(makePart(new THREE.BoxGeometry(0.012, 0.012, 0.052), getMat('brass'), -0.064, 0.034, -0.018));
-      group.add(makePart(new THREE.SphereGeometry(0.009, 8, 8), getMat('redLed'), 0.038, 0.046, -0.032));
+      addPart(new THREE.BoxGeometry(0.06, 0.012, 0.012), 'wireRed', -0.032, 0.036, -0.048, 0, 0.3, 0);
+      addPart(new THREE.BoxGeometry(0.012, 0.012, 0.052), 'brass', -0.064, 0.034, -0.018);
+      addPart(new THREE.SphereGeometry(0.009, 8, 8), 'redLed', 0.038, 0.046, -0.032);
 
       muzzlePosition.set(0.038, 0.052, -0.032);
       break;
     }
   }
 
-  return { group, muzzlePosition };
+  // Merge geometries per material key into module-level shared geometries to slash draw calls
+  const parts: Array<{ materialKey: WeaponMaterialKey; geometry: THREE.BufferGeometry }> = [];
+  const entries: WeaponGeometryBucket[] = [];
+  for (const [materialKey, geometries] of buckets.entries()) {
+    entries.push({ materialKey, geometries });
+  }
+  for (let i = 0; i < entries.length; i++) {
+    const { materialKey, geometries } = entries[i];
+    if (geometries.length === 1) {
+      geometries[0].userData.sharedGeometry = true;
+      parts.push({ materialKey, geometry: geometries[0] });
+    } else if (geometries.length > 1) {
+      const merged = mergeGeometries(geometries, false) as THREE.BufferGeometry | null;
+      if (merged) {
+        for (let g = 0; g < geometries.length; g++) {
+          geometries[g].dispose();
+        }
+        merged.userData.sharedGeometry = true;
+        parts.push({ materialKey, geometry: merged });
+      } else {
+        for (let g = 0; g < geometries.length; g++) {
+          geometries[g].userData.sharedGeometry = true;
+          parts.push({ materialKey, geometry: geometries[g] });
+        }
+      }
+    }
+  }
+
+  return { parts, muzzlePosition };
+}
+
+function getWeaponTemplate(weaponId: WeaponId): CachedWeaponTemplate {
+  let tpl = weaponTemplateCache.get(weaponId);
+  if (!tpl) {
+    tpl = buildWeaponTemplate(weaponId);
+    weaponTemplateCache.set(weaponId, tpl);
+  }
+  return tpl;
+}
+
+/**
+ * Creates a recognizable low-poly 3D weapon mesh oriented with barrel pointing along -Z
+ * and grip anchored near origin (0, 0, 0). Used by both first-person viewmodels,
+ * third-person character models, flying grenades, and planted C4.
+ * Geometries are merged per material and cached at module scope alongside shared materials.
+ */
+export function createWeaponMesh(weaponId: WeaponId): BuiltWeaponMesh {
+  const tpl = getWeaponTemplate(weaponId);
+  const group = new THREE.Group();
+  group.name = `weapon_${weaponId}`;
+
+  for (let i = 0; i < tpl.parts.length; i++) {
+    const part = tpl.parts[i];
+    const mesh = new THREE.Mesh(part.geometry, getSharedWeaponMaterial(part.materialKey));
+    group.add(mesh);
+  }
+
+  return { group, muzzlePosition: tpl.muzzlePosition.clone() };
 }
 
 export function disposeObject3D(root: THREE.Object3D): void {
@@ -444,13 +504,15 @@ export function disposeObject3D(root: THREE.Object3D): void {
 
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
-    if (mesh.geometry) {
+    if (mesh.geometry && !mesh.geometry.userData?.sharedGeometry) {
       geometries.add(mesh.geometry);
     }
     if (mesh.material) {
       if (Array.isArray(mesh.material)) {
-        for (const m of mesh.material) materials.add(m);
-      } else {
+        for (const m of mesh.material) {
+          if (!m.userData?.sharedMaterial) materials.add(m);
+        }
+      } else if (!mesh.material.userData?.sharedMaterial) {
         materials.add(mesh.material);
       }
     }
@@ -612,6 +674,13 @@ export class ViewmodelController {
   private boltCycleTimer = 0;
   private inspectTimer = 0;
   private readonly inspectDuration = 2.1;
+  private reloadEnvelope = 0;
+  private reloadMagTap = 0;
+
+  private readonly tmpArmToShoulder = new THREE.Vector3();
+  private readonly tmpArmForward = new THREE.Vector3(0, 0, 1);
+  private readonly tmpRightShoulder = new THREE.Vector3(0.22, -0.34, 0.38);
+  private readonly tmpLeftShoulder = new THREE.Vector3(-0.34, -0.34, 0.24);
 
   constructor(aspect: number) {
     this.scene = new THREE.Scene();
@@ -712,10 +781,10 @@ export class ViewmodelController {
   ): void {
     arm.position.copy(handTarget);
     // Orient arm in weapon-anchor local space so local +Z points from handTarget to shoulderOrigin
-    const toShoulder = shoulderOrigin.clone().sub(handTarget);
-    if (toShoulder.lengthSq() > 1e-6) {
-      toShoulder.normalize();
-      arm.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), toShoulder);
+    this.tmpArmToShoulder.copy(shoulderOrigin).sub(handTarget);
+    if (this.tmpArmToShoulder.lengthSq() > 1e-6) {
+      this.tmpArmToShoulder.normalize();
+      arm.quaternion.setFromUnitVectors(this.tmpArmForward, this.tmpArmToShoulder);
     }
   }
 
@@ -733,7 +802,7 @@ export class ViewmodelController {
     return this.visible;
   }
 
-  /** Clears transient firing/muzzle/recoil/inspect animation state when leaving a match. */
+  /** Clears transient firing/muzzle/recoil/inspect/reload animation state when leaving a match. */
   resetTransientState(): void {
     this.recoilZ = 0;
     this.recoilPitch = 0;
@@ -742,9 +811,27 @@ export class ViewmodelController {
     this.throwTimer = 0;
     this.boltCycleTimer = 0;
     this.inspectTimer = 0;
+    this.reloadEnvelope = 0;
+    this.reloadMagTap = 0;
     this.muzzleFlashTimer = 0;
     this.muzzleFlashGroup.visible = false;
     this.muzzleLight.intensity = 0;
+  }
+
+  /**
+   * Pre-builds weapon meshes into cache (hidden until equipped) so first weapon
+   * switch and shader compile incur zero runtime hitch.
+   */
+  preloadWeapons(weaponIds?: readonly WeaponId[]): void {
+    const ids = weaponIds ?? (Object.keys(WEAPON_POSES) as WeaponId[]);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (this.weaponCache.has(id)) continue;
+      const built = createWeaponMesh(id);
+      built.group.visible = this.activeWeaponId === id;
+      this.weaponCache.set(id, built);
+      this.weaponAnchor.add(built.group);
+    }
   }
 
   /** Trigger smooth CS-style 2.1s weapon showcase/inspect animation. */
@@ -780,6 +867,8 @@ export class ViewmodelController {
     this.throwTimer = 0;
     this.boltCycleTimer = 0;
     this.inspectTimer = 0;
+    this.reloadEnvelope = 0;
+    this.reloadMagTap = 0;
     this.muzzleFlashTimer = 0;
     this.muzzleFlashGroup.visible = false;
     this.muzzleLight.intensity = 0;
@@ -792,20 +881,12 @@ export class ViewmodelController {
     this.muzzleLight.position.copy(built.muzzlePosition);
 
     // Position first-person sleeved arms cleanly onto weapon grip/handguard
-    this.positionArm(
-      this.rightArmGroup,
-      pose.rightHandTarget,
-      new THREE.Vector3(0.22, -0.34, 0.38),
-    );
+    this.positionArm(this.rightArmGroup, pose.rightHandTarget, this.tmpRightShoulder);
     this.rightArmGroup.visible = true;
 
     if (pose.leftHandTarget) {
       this.leftArmGroup.visible = true;
-      this.positionArm(
-        this.leftArmGroup,
-        pose.leftHandTarget,
-        new THREE.Vector3(-0.34, -0.34, 0.24),
-      );
+      this.positionArm(this.leftArmGroup, pose.leftHandTarget, this.tmpLeftShoulder);
     } else {
       this.leftArmGroup.visible = false;
     }
@@ -1054,15 +1135,24 @@ export class ViewmodelController {
       }
     }
 
-    // Reload dip & tilt with mid-reload magazine insert bump
-    if (reloading) {
+    // Reload dip & tilt with mid-reload magazine insert bump and smooth exit decay
+    if (reloading && alive) {
       const p = clamp(reloadProgress, 0, 1);
-      const envelope = Math.sin(p * Math.PI);
-      const magTap = Math.exp(-Math.pow((p - 0.56) / 0.08, 2));
-      oy -= envelope * 0.145 - magTap * 0.025;
-      ox -= envelope * 0.04;
-      rz += envelope * 0.46;
-      rx -= envelope * 0.26 - magTap * 0.08;
+      this.reloadEnvelope = Math.sin(p * Math.PI);
+      this.reloadMagTap = Math.exp(-Math.pow((p - 0.56) / 0.08, 2));
+    } else if (this.reloadEnvelope > 0 || this.reloadMagTap > 0) {
+      const reloadDecay = Math.exp(-18 * safeDt);
+      this.reloadEnvelope *= reloadDecay;
+      this.reloadMagTap *= reloadDecay;
+      if (this.reloadEnvelope < 0.0005) this.reloadEnvelope = 0;
+      if (this.reloadMagTap < 0.0005) this.reloadMagTap = 0;
+    }
+
+    if (this.reloadEnvelope > 0 || this.reloadMagTap > 0) {
+      oy -= this.reloadEnvelope * 0.145 - this.reloadMagTap * 0.025;
+      ox -= this.reloadEnvelope * 0.04;
+      rz += this.reloadEnvelope * 0.46;
+      rx -= this.reloadEnvelope * 0.26 - this.reloadMagTap * 0.08;
     }
 
     // Knife slash arc

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   PLAYER_CROUCH_HEIGHT,
   PLAYER_HEIGHT,
@@ -104,6 +105,251 @@ function getPaletteForPlayer(team: Team, playerId: string): CharacterPalette {
 
 const STAND_CROUCH_DELTA = PLAYER_HEIGHT - PLAYER_CROUCH_HEIGHT; // 0.60m
 
+// Module-level shared geometry & material caches for RemotePlayerMesh (zero per-player geometry allocations)
+const sharedBoxGeoCache = new Map<string, THREE.BoxGeometry>();
+const sharedCylGeoCache = new Map<string, THREE.CylinderGeometry>();
+
+function getSharedBoxGeo(w: number, h: number, d: number): THREE.BoxGeometry {
+  const key = `${w}|${h}|${d}`;
+  let geo = sharedBoxGeoCache.get(key);
+  if (!geo) {
+    geo = new THREE.BoxGeometry(w, h, d);
+    geo.userData.sharedGeometry = true;
+    sharedBoxGeoCache.set(key, geo);
+  }
+  return geo;
+}
+
+function getSharedCylGeo(rt: number, rb: number, h: number, segs: number): THREE.CylinderGeometry {
+  const key = `${rt}|${rb}|${h}|${segs}`;
+  let geo = sharedCylGeoCache.get(key);
+  if (!geo) {
+    geo = new THREE.CylinderGeometry(rt, rb, h, segs);
+    geo.userData.sharedGeometry = true;
+    sharedCylGeoCache.set(key, geo);
+  }
+  return geo;
+}
+
+interface BoxPartSpec {
+  w: number;
+  h: number;
+  d: number;
+  x: number;
+  y: number;
+  z: number;
+  rx?: number;
+  ry?: number;
+  rz?: number;
+}
+
+const TMP_MERGE_MATRIX = new THREE.Matrix4();
+const TMP_MERGE_POS = new THREE.Vector3();
+const TMP_MERGE_EULER = new THREE.Euler();
+const TMP_MERGE_QUAT = new THREE.Quaternion();
+const TMP_MERGE_SCALE = new THREE.Vector3(1, 1, 1);
+
+function buildMergedSharedBoxes(specs: readonly BoxPartSpec[]): THREE.BufferGeometry {
+  const geoms: THREE.BufferGeometry[] = [];
+  for (let i = 0; i < specs.length; i++) {
+    const s = specs[i];
+    const g = new THREE.BoxGeometry(s.w, s.h, s.d);
+    TMP_MERGE_POS.set(s.x, s.y, s.z);
+    TMP_MERGE_EULER.set(s.rx ?? 0, s.ry ?? 0, s.rz ?? 0);
+    TMP_MERGE_QUAT.setFromEuler(TMP_MERGE_EULER);
+    TMP_MERGE_MATRIX.compose(TMP_MERGE_POS, TMP_MERGE_QUAT, TMP_MERGE_SCALE);
+    g.applyMatrix4(TMP_MERGE_MATRIX);
+    geoms.push(g);
+  }
+  if (geoms.length === 1) {
+    geoms[0].userData.sharedGeometry = true;
+    return geoms[0];
+  }
+  const merged = mergeGeometries(geoms, false) as THREE.BufferGeometry | null;
+  if (merged) {
+    for (let i = 0; i < geoms.length; i++) geoms[i].dispose();
+    merged.userData.sharedGeometry = true;
+    return merged;
+  }
+  geoms[0].userData.sharedGeometry = true;
+  return geoms[0];
+}
+
+interface SharedCharacterGeometries {
+  torsoVestAndPack: THREE.BufferGeometry;
+  torsoPouches: THREE.BufferGeometry;
+  torsoAccents: THREE.BufferGeometry;
+  aimArmSleeves: THREE.BufferGeometry;
+  aimArmGloves: THREE.BufferGeometry;
+  muzzleFlashGeo: THREE.BufferGeometry;
+  muzzleFlashMat: THREE.MeshBasicMaterial;
+}
+
+let sharedCharAssets: SharedCharacterGeometries | null = null;
+
+function getSharedCharacterAssets(): SharedCharacterGeometries {
+  if (!sharedCharAssets) {
+    // Merge cone + flash core into 1 draw call for remote muzzle flash
+    const cone = new THREE.ConeGeometry(0.09, 0.28, 7, 1, true);
+    TMP_MERGE_POS.set(0, 0, -0.14);
+    TMP_MERGE_EULER.set(-Math.PI / 2, 0, 0);
+    TMP_MERGE_QUAT.setFromEuler(TMP_MERGE_EULER);
+    TMP_MERGE_MATRIX.compose(TMP_MERGE_POS, TMP_MERGE_QUAT, TMP_MERGE_SCALE);
+    cone.applyMatrix4(TMP_MERGE_MATRIX);
+
+    const core = new THREE.SphereGeometry(0.065, 6, 6);
+    const flashMerged = mergeGeometries([cone, core], false) as THREE.BufferGeometry | null;
+    if (flashMerged) {
+      cone.dispose();
+      core.dispose();
+      flashMerged.userData.sharedGeometry = true;
+    } else {
+      cone.userData.sharedGeometry = true;
+    }
+
+    const flashMat = new THREE.MeshBasicMaterial({
+      color: '#ffba42',
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    flashMat.userData.sharedMaterial = true;
+
+    sharedCharAssets = {
+      // Tactical chest armor vest + back gear pack share vestMat
+      torsoVestAndPack: buildMergedSharedBoxes([
+        { w: 0.43, h: 0.42, d: 0.27, x: 0, y: 0.27, z: 0 },
+        { w: 0.28, h: 0.34, d: 0.12, x: 0, y: 0.29, z: 0.175 },
+      ]),
+      // 3 front chest ammo pouches share bootsMat
+      torsoPouches: buildMergedSharedBoxes([
+        { w: 0.08, h: 0.12, d: 0.055, x: -0.11, y: 0.19, z: -0.155 },
+        { w: 0.08, h: 0.12, d: 0.055, x: 0, y: 0.19, z: -0.155 },
+        { w: 0.08, h: 0.12, d: 0.055, x: 0.11, y: 0.19, z: -0.155 },
+      ]),
+      // Chest team accent stripe + left/right shoulder pads share accentMat
+      torsoAccents: buildMergedSharedBoxes([
+        { w: 0.32, h: 0.055, d: 0.285, x: 0, y: 0.39, z: 0 },
+        { w: 0.12, h: 0.14, d: 0.22, x: -0.245, y: 0.45, z: 0 },
+        { w: 0.12, h: 0.14, d: 0.22, x: 0.245, y: 0.45, z: 0 },
+      ]),
+      // All 4 aim-arm sleeve segments share shirtMat
+      aimArmSleeves: buildMergedSharedBoxes([
+        { w: 0.11, h: 0.11, d: 0.28, x: 0.24, y: -0.04, z: -0.12, rx: 0.15, ry: 0.15 },
+        { w: 0.095, h: 0.095, d: 0.24, x: 0.2, y: -0.08, z: -0.28, rx: 0.06, ry: 0.18 },
+        { w: 0.11, h: 0.11, d: 0.28, x: -0.23, y: -0.04, z: -0.13, rx: 0.18, ry: -0.32 },
+        { w: 0.095, h: 0.095, d: 0.29, x: -0.04, y: -0.08, z: -0.36, rx: 0.08, ry: -0.68 },
+      ]),
+      // Both tactical gloves share bootsMat
+      aimArmGloves: buildMergedSharedBoxes([
+        { w: 0.085, h: 0.085, d: 0.095, x: 0.18, y: -0.1, z: -0.35 },
+        { w: 0.085, h: 0.085, d: 0.095, x: 0.14, y: -0.08, z: -0.5 },
+      ]),
+      muzzleFlashGeo: flashMerged ?? cone,
+      muzzleFlashMat: flashMat,
+    };
+  }
+  return sharedCharAssets;
+}
+
+type HeadMatSlot = 'skin' | 'helmet' | 'vest' | 'accent' | 'visor';
+
+interface SharedHeadPart {
+  geometry: THREE.BufferGeometry;
+  matSlot: HeadMatSlot;
+  castShadow: boolean;
+}
+
+const sharedHeadPartCache = new Map<'ct' | 't' | 'ffa', readonly SharedHeadPart[]>();
+
+function getSharedHeadParts(team: Team): readonly SharedHeadPart[] {
+  const key: 'ct' | 't' | 'ffa' = team === 'ct' ? 'ct' : team === 't' ? 't' : 'ffa';
+  let parts = sharedHeadPartCache.get(key);
+  if (parts) return parts;
+
+  const headBase = buildMergedSharedBoxes([
+    { w: 0.24, h: 0.25, d: 0.24, x: 0, y: 0.14, z: 0 },
+  ]);
+
+  if (key === 'ct') {
+    parts = [
+      { geometry: headBase, matSlot: 'skin', castShadow: true },
+      {
+        geometry: buildMergedSharedBoxes([
+          { w: 0.285, h: 0.16, d: 0.29, x: 0, y: 0.225, z: 0.01 },
+          { w: 0.24, h: 0.055, d: 0.25, x: 0, y: 0.295, z: 0.01 },
+        ]),
+        matSlot: 'helmet',
+        castShadow: true,
+      },
+      {
+        geometry: buildMergedSharedBoxes([{ w: 0.25, h: 0.12, d: 0.25, x: 0, y: 0.085, z: 0 }]),
+        matSlot: 'vest',
+        castShadow: false,
+      },
+      {
+        geometry: buildMergedSharedBoxes([{ w: 0.26, h: 0.085, d: 0.06, x: 0, y: 0.175, z: -0.115 }]),
+        matSlot: 'visor',
+        castShadow: false,
+      },
+      {
+        geometry: buildMergedSharedBoxes([{ w: 0.05, h: 0.065, d: 0.295, x: 0, y: 0.285, z: 0.01 }]),
+        matSlot: 'accent',
+        castShadow: false,
+      },
+    ];
+  } else if (key === 't') {
+    parts = [
+      { geometry: headBase, matSlot: 'skin', castShadow: true },
+      {
+        geometry: buildMergedSharedBoxes([
+          { w: 0.265, h: 0.115, d: 0.265, x: 0, y: 0.24, z: 0.005 },
+          { w: 0.25, h: 0.09, d: 0.25, x: 0, y: 0.065, z: -0.005 },
+        ]),
+        matSlot: 'helmet',
+        castShadow: true,
+      },
+      {
+        geometry: buildMergedSharedBoxes([
+          { w: 0.275, h: 0.06, d: 0.275, x: 0, y: 0.22, z: 0.005 },
+          { w: 0.08, h: 0.12, d: 0.055, x: 0, y: 0.17, z: 0.155, rx: 0.28 },
+        ]),
+        matSlot: 'accent',
+        castShadow: false,
+      },
+      {
+        geometry: buildMergedSharedBoxes([{ w: 0.22, h: 0.052, d: 0.045, x: 0, y: 0.16, z: -0.115 }]),
+        matSlot: 'visor',
+        castShadow: false,
+      },
+    ];
+  } else {
+    parts = [
+      { geometry: headBase, matSlot: 'skin', castShadow: true },
+      {
+        geometry: buildMergedSharedBoxes([{ w: 0.28, h: 0.15, d: 0.28, x: 0, y: 0.225, z: 0.005 }]),
+        matSlot: 'helmet',
+        castShadow: true,
+      },
+      {
+        geometry: buildMergedSharedBoxes([{ w: 0.08, h: 0.075, d: 0.295, x: 0, y: 0.28, z: 0.005 }]),
+        matSlot: 'accent',
+        castShadow: false,
+      },
+      {
+        geometry: buildMergedSharedBoxes([{ w: 0.25, h: 0.075, d: 0.055, x: 0, y: 0.165, z: -0.115 }]),
+        matSlot: 'visor',
+        castShadow: false,
+      },
+    ];
+  }
+
+  sharedHeadPartCache.set(key, parts);
+  return parts;
+}
+
 /**
  * Articulated low-poly CS-style character visual scaled to exact physics dimensions:
  * - Standing total height: PLAYER_HEIGHT (1.75m), head hitbox y=[1.43, 1.75]
@@ -142,6 +388,7 @@ export class RemotePlayerMesh {
 
   // Dynamic animation state
   private crouchAmount = 0;
+  private reloadBlend = 0;
   private walkPhase = 0;
   private walkBlend = 0;
   private hitFlashTimer = 0;
@@ -189,11 +436,11 @@ export class RemotePlayerMesh {
     this.pelvisPivot.position.y = 0.78;
     this.fallPivot.add(this.pelvisPivot);
 
-    // Belt & hips
-    const pelvis = this.makeShadowMesh(new THREE.BoxGeometry(0.36, 0.14, 0.24), this.pantsMat);
+    // Belt & hips (shared cached geometries; only primary pelvis silhouette casts shadow)
+    const pelvis = this.makeMesh(getSharedBoxGeo(0.36, 0.14, 0.24), this.pantsMat, true);
     pelvis.position.y = 0.04;
     this.pelvisPivot.add(pelvis);
-    const belt = this.makeShadowMesh(new THREE.BoxGeometry(0.38, 0.055, 0.26), this.bootsMat);
+    const belt = this.makeMesh(getSharedBoxGeo(0.38, 0.055, 0.26), this.bootsMat, false);
     belt.position.y = 0.095;
     this.pelvisPivot.add(belt);
 
@@ -209,43 +456,29 @@ export class RemotePlayerMesh {
     this.pelvisPivot.add(this.rightLegPivot);
 
     // Torso (spans local y = 0.10 .. 0.65 -> world y = 0.88 .. 1.43)
+    const sharedAssets = getSharedCharacterAssets();
     this.torsoGroup = new THREE.Group();
     this.torsoGroup.position.y = 0.1;
     this.pelvisPivot.add(this.torsoGroup);
 
-    const torsoCore = this.makeShadowMesh(new THREE.BoxGeometry(0.38, 0.52, 0.22), this.shirtMat);
+    const torsoCore = this.makeMesh(getSharedBoxGeo(0.38, 0.52, 0.22), this.shirtMat, true);
     torsoCore.position.y = 0.26;
     this.torsoGroup.add(torsoCore);
 
-    // Tactical chest armor vest
-    const vest = this.makeShadowMesh(new THREE.BoxGeometry(0.43, 0.42, 0.27), this.vestMat);
-    vest.position.y = 0.27;
-    this.torsoGroup.add(vest);
+    // Merged tactical chest armor vest + back gear pack (1 draw call, casts torso shadow)
+    const vestAndPack = this.makeMesh(sharedAssets.torsoVestAndPack, this.vestMat, true);
+    this.torsoGroup.add(vestAndPack);
 
-    // Front chest ammo pouches + team accent strip
-    for (const px of [-0.11, 0, 0.11]) {
-      const pouch = this.makeShadowMesh(new THREE.BoxGeometry(0.08, 0.12, 0.055), this.bootsMat);
-      pouch.position.set(px, 0.19, -0.155);
-      this.torsoGroup.add(pouch);
-    }
-    const chestStripe = this.makeShadowMesh(new THREE.BoxGeometry(0.32, 0.055, 0.285), this.accentMat);
-    chestStripe.position.set(0, 0.39, 0);
-    this.torsoGroup.add(chestStripe);
+    // Merged 3 front ammo pouches (1 draw call, no shadow)
+    const pouches = this.makeMesh(sharedAssets.torsoPouches, this.bootsMat, false);
+    this.torsoGroup.add(pouches);
 
-    // Back tactical gear pack
-    const backpack = this.makeShadowMesh(new THREE.BoxGeometry(0.28, 0.34, 0.12), this.vestMat);
-    backpack.position.set(0, 0.29, 0.175);
-    this.torsoGroup.add(backpack);
+    // Merged chest team accent stripe + left/right shoulder pads (1 draw call, no shadow)
+    const accents = this.makeMesh(sharedAssets.torsoAccents, this.accentMat, false);
+    this.torsoGroup.add(accents);
 
-    // Shoulder pads
-    for (const sx of [-0.245, 0.245]) {
-      const pad = this.makeShadowMesh(new THREE.BoxGeometry(0.12, 0.14, 0.22), this.accentMat);
-      pad.position.set(sx, 0.45, 0);
-      this.torsoGroup.add(pad);
-    }
-
-    // Neck collar
-    const neck = this.makeShadowMesh(new THREE.CylinderGeometry(0.068, 0.08, 0.07, 8), this.skinMat);
+    // Neck collar (small detail, no shadow)
+    const neck = this.makeMesh(getSharedCylGeo(0.068, 0.08, 0.07, 8), this.skinMat, false);
     neck.position.y = 0.545;
     this.torsoGroup.add(neck);
 
@@ -260,30 +493,18 @@ export class RemotePlayerMesh {
     this.weaponRigPivot.position.set(0, 0.43, -0.02);
     this.torsoGroup.add(this.weaponRigPivot);
 
-    this.buildAimArms();
+    this.buildAimArms(sharedAssets);
 
     // Weapon mount in right hand, facing -Z
     this.weaponMount = new THREE.Group();
     this.weaponMount.position.set(0.18, -0.09, -0.34);
     this.weaponRigPivot.add(this.weaponMount);
 
-    // Remote muzzle flash cone & cross
+    // Remote muzzle flash (single merged shared mesh + shared additive material)
     this.muzzleFlashGroup = new THREE.Group();
     this.muzzleFlashGroup.visible = false;
-    const flashMat = new THREE.MeshBasicMaterial({
-      color: '#ffba42',
-      transparent: true,
-      opacity: 0.92,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    const cone = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.28, 7, 1, true), flashMat);
-    cone.rotation.x = -Math.PI / 2;
-    cone.position.z = -0.14;
-    this.muzzleFlashGroup.add(cone);
-    const flashCore = new THREE.Mesh(new THREE.SphereGeometry(0.065, 6, 6), flashMat);
-    this.muzzleFlashGroup.add(flashCore);
+    const flashMesh = new THREE.Mesh(sharedAssets.muzzleFlashGeo, sharedAssets.muzzleFlashMat);
+    this.muzzleFlashGroup.add(flashMesh);
     this.weaponMount.add(this.muzzleFlashGroup);
 
     // Floating teammate nametag + HP bar sprite
@@ -313,9 +534,13 @@ export class RemotePlayerMesh {
     return mat;
   }
 
-  private makeShadowMesh(geom: THREE.BufferGeometry, mat: THREE.Material): THREE.Mesh {
+  private makeMesh(
+    geom: THREE.BufferGeometry,
+    mat: THREE.Material,
+    castShadow: boolean,
+  ): THREE.Mesh {
     const mesh = new THREE.Mesh(geom, mat);
-    mesh.castShadow = true;
+    mesh.castShadow = castShadow;
     mesh.receiveShadow = true;
     return mesh;
   }
@@ -324,13 +549,13 @@ export class RemotePlayerMesh {
     const hip = new THREE.Group();
     hip.position.set(xOffset, 0, 0);
 
-    // Upper thigh (0 .. -0.39)
-    const thigh = this.makeShadowMesh(new THREE.BoxGeometry(0.155, 0.4, 0.17), this.pantsMat);
+    // Upper thigh (0 .. -0.39) — main leg silhouette casts shadow
+    const thigh = this.makeMesh(getSharedBoxGeo(0.155, 0.4, 0.17), this.pantsMat, true);
     thigh.position.y = -0.195;
     hip.add(thigh);
 
-    // Knee pad
-    const kneePad = this.makeShadowMesh(new THREE.BoxGeometry(0.165, 0.095, 0.05), this.bootsMat);
+    // Knee pad (small accessory — no shadow cast)
+    const kneePad = this.makeMesh(getSharedBoxGeo(0.165, 0.095, 0.05), this.bootsMat, false);
     kneePad.position.set(0, -0.38, -0.078);
     hip.add(kneePad);
 
@@ -339,129 +564,51 @@ export class RemotePlayerMesh {
     knee.position.set(0, -0.39, 0);
     hip.add(knee);
 
-    const shin = this.makeShadowMesh(new THREE.BoxGeometry(0.14, 0.31, 0.15), this.pantsMat);
+    const shin = this.makeMesh(getSharedBoxGeo(0.14, 0.31, 0.15), this.pantsMat, true);
     shin.position.y = -0.145;
     knee.add(shin);
 
     // Combat boot touching ground at -0.39 from knee (-0.78 total from hip)
-    const boot = this.makeShadowMesh(new THREE.BoxGeometry(0.15, 0.11, 0.23), this.bootsMat);
+    const boot = this.makeMesh(getSharedBoxGeo(0.15, 0.11, 0.23), this.bootsMat, true);
     boot.position.set(0, -0.335, -0.032);
     knee.add(boot);
 
     return { hip, knee };
   }
 
-  private buildAimArms(): void {
-    // Right arm extending forward toward weapon grip
-    const rUpper = this.makeShadowMesh(new THREE.BoxGeometry(0.11, 0.11, 0.28), this.shirtMat);
-    rUpper.position.set(0.24, -0.04, -0.12);
-    rUpper.rotation.set(0.15, 0.15, 0);
-    this.weaponRigPivot.add(rUpper);
+  private buildAimArms(sharedAssets: SharedCharacterGeometries): void {
+    // Merged upper/lower arms (1 draw call, no shadow cast) + merged gloves (1 draw call)
+    this.weaponRigPivot.add(this.makeMesh(sharedAssets.aimArmSleeves, this.shirtMat, false));
+    this.weaponRigPivot.add(this.makeMesh(sharedAssets.aimArmGloves, this.bootsMat, false));
+  }
 
-    const rForearm = this.makeShadowMesh(new THREE.BoxGeometry(0.095, 0.095, 0.24), this.shirtMat);
-    rForearm.position.set(0.2, -0.08, -0.28);
-    rForearm.rotation.set(0.06, 0.18, 0);
-    this.weaponRigPivot.add(rForearm);
-
-    const rGlove = this.makeShadowMesh(new THREE.BoxGeometry(0.085, 0.085, 0.095), this.bootsMat);
-    rGlove.position.set(0.18, -0.1, -0.35);
-    this.weaponRigPivot.add(rGlove);
-
-    // Left support arm reaching forward-right under barrel
-    const lUpper = this.makeShadowMesh(new THREE.BoxGeometry(0.11, 0.11, 0.28), this.shirtMat);
-    lUpper.position.set(-0.23, -0.04, -0.13);
-    lUpper.rotation.set(0.18, -0.32, 0);
-    this.weaponRigPivot.add(lUpper);
-
-    const lForearm = this.makeShadowMesh(new THREE.BoxGeometry(0.095, 0.095, 0.29), this.shirtMat);
-    lForearm.position.set(-0.04, -0.08, -0.36);
-    lForearm.rotation.set(0.08, -0.68, 0);
-    this.weaponRigPivot.add(lForearm);
-
-    const lGlove = this.makeShadowMesh(new THREE.BoxGeometry(0.085, 0.085, 0.095), this.bootsMat);
-    lGlove.position.set(0.14, -0.08, -0.5);
-    this.weaponRigPivot.add(lGlove);
+  private getHeadMaterial(slot: HeadMatSlot): THREE.MeshStandardMaterial {
+    switch (slot) {
+      case 'skin':
+        return this.skinMat;
+      case 'helmet':
+        return this.helmetMat;
+      case 'vest':
+        return this.vestMat;
+      case 'accent':
+        return this.accentMat;
+      case 'visor':
+        return this.visorMat;
+    }
   }
 
   private rebuildHeadSilhouette(team: Team): void {
     if (this.headSilhouetteGroup) {
       this.headPivot.remove(this.headSilhouetteGroup);
-      // Dispose only geometries inside headSilhouetteGroup (materials are owned by RemotePlayerMesh)
-      this.headSilhouetteGroup.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (mesh.geometry) mesh.geometry.dispose();
-      });
+      // Geometries are module-level shared and materials belong to RemotePlayerMesh
+      this.headSilhouetteGroup.clear();
     }
 
     const g = new THREE.Group();
-
-    // Base head block (spans local y = 0.01 .. 0.27 -> world 1.45 .. 1.71)
-    const headBase = this.makeShadowMesh(new THREE.BoxGeometry(0.24, 0.25, 0.24), this.skinMat);
-    headBase.position.y = 0.14;
-    g.add(headBase);
-
-    if (team === 'ct') {
-      // Iconic rounded CT ballistic helmet + dark tactical visor & balaclava lower face
-      const helmetCrown = this.makeShadowMesh(new THREE.BoxGeometry(0.285, 0.16, 0.29), this.helmetMat);
-      helmetCrown.position.set(0, 0.225, 0.01);
-      g.add(helmetCrown);
-
-      const helmetTop = this.makeShadowMesh(new THREE.BoxGeometry(0.24, 0.055, 0.25), this.helmetMat);
-      helmetTop.position.set(0, 0.295, 0.01);
-      g.add(helmetTop);
-
-      // Navy balaclava covering jaw/nose
-      const mask = this.makeShadowMesh(new THREE.BoxGeometry(0.25, 0.12, 0.25), this.vestMat);
-      mask.position.set(0, 0.085, 0);
-      g.add(mask);
-
-      // Dark reflective CT tactical visor/goggles across front (-Z)
-      const visor = this.makeShadowMesh(new THREE.BoxGeometry(0.26, 0.085, 0.06), this.visorMat);
-      visor.position.set(0, 0.175, -0.115);
-      g.add(visor);
-
-      // Subtle light-blue helmet accent stripe
-      const stripe = this.makeShadowMesh(new THREE.BoxGeometry(0.05, 0.065, 0.295), this.accentMat);
-      stripe.position.set(0, 0.285, 0.01);
-      g.add(stripe);
-    } else if (team === 't') {
-      // Distinctive T desert bandana / wrap + dark tactical sunglasses + lower wrap
-      const headWrap = this.makeShadowMesh(new THREE.BoxGeometry(0.265, 0.115, 0.265), this.helmetMat);
-      headWrap.position.set(0, 0.24, 0.005);
-      g.add(headWrap);
-
-      // Ochre forehead bandana band + trailing knot at back (+Z)
-      const bandana = this.makeShadowMesh(new THREE.BoxGeometry(0.275, 0.06, 0.275), this.accentMat);
-      bandana.position.set(0, 0.22, 0.005);
-      g.add(bandana);
-
-      const knot = this.makeShadowMesh(new THREE.BoxGeometry(0.08, 0.12, 0.055), this.accentMat);
-      knot.position.set(0, 0.17, 0.155);
-      knot.rotation.x = 0.28;
-      g.add(knot);
-
-      // Dark wrap around mouth
-      const lowerMask = this.makeShadowMesh(new THREE.BoxGeometry(0.25, 0.09, 0.25), this.helmetMat);
-      lowerMask.position.set(0, 0.065, -0.005);
-      g.add(lowerMask);
-
-      // Dark tinted shades on front (-Z)
-      const shades = this.makeShadowMesh(new THREE.BoxGeometry(0.22, 0.052, 0.045), this.visorMat);
-      shades.position.set(0, 0.16, -0.115);
-      g.add(shades);
-    } else {
-      // FFA tactical combat helmet with player-specific bright accent stripe
-      const helmet = this.makeShadowMesh(new THREE.BoxGeometry(0.28, 0.15, 0.28), this.helmetMat);
-      helmet.position.set(0, 0.225, 0.005);
-      g.add(helmet);
-
-      const crest = this.makeShadowMesh(new THREE.BoxGeometry(0.08, 0.075, 0.295), this.accentMat);
-      crest.position.set(0, 0.28, 0.005);
-      g.add(crest);
-
-      const visor = this.makeShadowMesh(new THREE.BoxGeometry(0.25, 0.075, 0.055), this.visorMat);
-      visor.position.set(0, 0.165, -0.115);
-      g.add(visor);
+    const parts = getSharedHeadParts(team);
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      g.add(this.makeMesh(part.geometry, this.getHeadMaterial(part.matSlot), part.castShadow));
     }
 
     this.headSilhouetteGroup = g;
@@ -493,12 +640,7 @@ export class RemotePlayerMesh {
     if (!built) {
       built = createWeaponMesh(weaponId);
       built.group.scale.setScalar(0.92);
-      built.group.traverse((obj) => {
-        const m = obj as THREE.Mesh;
-        if (m.isMesh) {
-          m.castShadow = true;
-        }
-      });
+      // Skip shadow casting on held third-person weapons to keep shadow pass fast
       this.weaponCache.set(weaponId, built);
       this.weaponMount.add(built.group);
     }
@@ -668,10 +810,27 @@ export class RemotePlayerMesh {
     this.headPivot.scale.set(1, invTorsoScaleY, 1);
     this.weaponRigPivot.scale.set(1, invTorsoScaleY, 1);
 
-    // Head & weapon pitch tracking (+pitch looks UP)
+    // Head & weapon pitch tracking (+pitch looks UP) + subtle low-gun reload posture
     const clampedPitch = clamp(state.pitch, -0.85, 0.85);
     this.headPivot.rotation.x = state.alive ? clampedPitch * 0.8 : 0;
-    this.weaponRigPivot.rotation.x = state.alive ? clampedPitch * 0.68 : 0;
+
+    const targetReload = state.alive && state.reloading ? 1 : 0;
+    this.reloadBlend += (targetReload - this.reloadBlend) * (1 - Math.exp(-12 * safeDt));
+    if (this.reloadBlend < 0.001 && targetReload === 0) {
+      this.reloadBlend = 0;
+    }
+
+    const baseWeaponPitch = state.alive ? clampedPitch * 0.68 : 0;
+    this.weaponRigPivot.rotation.set(
+      baseWeaponPitch - this.reloadBlend * 0.34,
+      this.reloadBlend * 0.14,
+      this.reloadBlend * 0.24,
+    );
+    this.weaponRigPivot.position.set(
+      -this.reloadBlend * 0.02,
+      0.43 - this.reloadBlend * 0.075,
+      -0.02 + this.reloadBlend * 0.02,
+    );
 
     // Hit flash emissive decay
     if (this.hitFlashTimer > 0) {

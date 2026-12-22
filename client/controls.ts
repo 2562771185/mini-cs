@@ -9,7 +9,7 @@ export const BASE_RAD_PER_PIXEL = 0.0022;
 /** Calibrated so a ~400px half-screen swipe on mobile landscape turns ~133 deg at sensitivity=1. */
 export const TOUCH_RAD_PER_PIXEL = 0.0058;
 export const SCOPE_SENSITIVITY_MULT = 0.38;
-const MAX_MOUSE_DELTA_PX = 350;
+export const MAX_MOUSE_DELTA_PX = 1200;
 const MIN_SENSITIVITY = 0.1;
 const MAX_SENSITIVITY = 5.0;
 

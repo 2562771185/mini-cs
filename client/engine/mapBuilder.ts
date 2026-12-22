@@ -2,6 +2,11 @@ import * as THREE from 'three';
 import type { BombSiteZone, MapDef } from '../../shared/maps';
 import { applyWorldBoxUVs, getProceduralMaterial } from './textures';
 
+export interface BuildMapOptions {
+  /** Directional sun shadow map resolution (2048 desktop, 1024 mobile). */
+  shadowMapSize?: number;
+}
+
 export interface BuiltMap {
   mapId: MapDef['id'];
   group: THREE.Group;
@@ -207,7 +212,12 @@ function createSkyDome(map: MapDef, sunDirection: THREE.Vector3): {
   return { mesh, geometry, material };
 }
 
-export function buildMap(map: MapDef, maxAnisotropy = 4): BuiltMap {
+export function buildMap(
+  map: MapDef,
+  maxAnisotropy = 4,
+  options?: BuildMapOptions,
+): BuiltMap {
+  const shadowMapSize = options?.shadowMapSize ?? 2048;
   const group = new THREE.Group();
   group.name = `map_${map.id}`;
 
@@ -280,7 +290,7 @@ export function buildMap(map: MapDef, maxAnisotropy = 4): BuiltMap {
   );
   sunLight.target.position.set(centerX, 0, centerZ);
   sunLight.castShadow = true;
-  sunLight.shadow.mapSize.set(2048, 2048);
+  sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
   sunLight.shadow.camera.near = 10;
   sunLight.shadow.camera.far = 150;
   sunLight.shadow.camera.left = -shadowExtent;

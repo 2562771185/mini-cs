@@ -184,6 +184,42 @@ const RADAR_SIZE = 160;
 const RADAR_SCALE_PX_PER_M = 3.1;
 const RADAR_PING_DURATION_MS = 2400;
 const RADAR_BEACON_DURATION_MS = 4500;
+const RADAR_MIN_INTERVAL_MS = 33;
+const EMPTY_SMOKES: readonly SmokeSnapshot[] = [];
+
+const domTextCache = new WeakMap<Element, string>();
+const domClassNameCache = new WeakMap<Element, string>();
+const domStyleCache = new WeakMap<HTMLElement, Map<string, string>>();
+
+function setText(el: Element, value: string): void {
+  if (domTextCache.get(el) === value) return;
+  domTextCache.set(el, value);
+  el.textContent = value;
+}
+
+function setClassName(el: Element, value: string): void {
+  if (domClassNameCache.get(el) === value) return;
+  domClassNameCache.set(el, value);
+  el.className = value;
+}
+
+function setClass(el: Element, cls: string, active: boolean): void {
+  if (el.classList.contains(cls) !== active) {
+    el.classList.toggle(cls, active);
+    domClassNameCache.delete(el);
+  }
+}
+
+function setStyleProp(el: HTMLElement, prop: string, val: string): void {
+  let map = domStyleCache.get(el);
+  if (!map) {
+    map = new Map<string, string>();
+    domStyleCache.set(el, map);
+  }
+  if (map.get(prop) === val) return;
+  map.set(prop, val);
+  el.style.setProperty(prop, val);
+}
 
 function teamTextClass(team: Team): string {
   if (team === 'ct') return 'team-text-ct';
@@ -254,14 +290,14 @@ export class HudView {
   private lastLocalPlayer: PlayerSnapshot | null = null;
   private lastMatch: MatchState | null = null;
   private lastBomb: BombSnapshot | null = null;
-  private lastSmokes: readonly SmokeSnapshot[] = [];
+  private lastSmokes: readonly SmokeSnapshot[] = EMPTY_SMOKES;
   private currentBombTouchAction: BombTouchAction = null;
   private currentBuyAvailable = false;
 
-  // Animation states
-  private rafId: number | null = null;
+  // Animation states (driven synchronously inside main.ts rAF via update())
   private currentSpreadGap = 6;
   private targetSpreadGap = 6;
+  private appliedSpreadGap = -1;
   private hitmarkerStart = 0;
   private hitmarkerDuration = 140;
   private hitmarkerHeadshot = false;
@@ -278,6 +314,17 @@ export class HudView {
   private killItems: KillFeedItemState[] = [];
   private chatItems: ChatItemState[] = [];
   private deathContext: DeathContext | null = null;
+
+  // Offscreen static radar cache & 30Hz throttle
+  private readonly radarDpr: number;
+  private radarFovGrad: CanvasGradient | null = null;
+  private radarMapCanvas: HTMLCanvasElement | null = null;
+  private radarMapOriginX = 0;
+  private radarMapOriginZ = 0;
+  private radarMapWorldW = 0;
+  private radarMapWorldD = 0;
+  private lastRadarRenderMs = 0;
+  private readonly radarProjOut = { rx: 0, ry: 0, clamped: false };
 
   // DOM refs
   private readonly flashOverlay: HTMLDivElement;
@@ -473,12 +520,17 @@ export class HudView {
     this.radarCanvas = document.createElement('canvas');
     this.radarCanvas.className = 'hud-radar-canvas';
     this.radarCanvas.dataset.testid = 'hud-radar';
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.radarCanvas.width = RADAR_SIZE * dpr;
-    this.radarCanvas.height = RADAR_SIZE * dpr;
+    this.radarDpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.radarCanvas.width = RADAR_SIZE * this.radarDpr;
+    this.radarCanvas.height = RADAR_SIZE * this.radarDpr;
     this.radarCtx = this.radarCanvas.getContext('2d');
     if (this.radarCtx) {
-      this.radarCtx.scale(dpr, dpr);
+      this.radarCtx.scale(this.radarDpr, this.radarDpr);
+      const half = RADAR_SIZE / 2;
+      const fovGrad = this.radarCtx.createRadialGradient(half, half, 2, half, half, 56);
+      fovGrad.addColorStop(0, 'rgba(78, 168, 222, 0.34)');
+      fovGrad.addColorStop(1, 'rgba(78, 168, 222, 0.0)');
+      this.radarFovGrad = fovGrad;
     }
     radarFrame.appendChild(this.radarCanvas);
 
@@ -638,7 +690,7 @@ export class HudView {
     ammoNums.append(this.ammoMagEl, this.ammoSepEl, this.ammoReserveEl);
 
     this.reloadWrapEl = document.createElement('div');
-    this.reloadWrapEl.className = 'hud-reload-wrap hidden';
+    this.reloadWrapEl.className = 'hud-reload-wrap';
     const reloadLabelRow = document.createElement('div');
     reloadLabelRow.className = 'hud-reload-label';
     const reloadTitle = document.createElement('span');
@@ -1007,9 +1059,11 @@ export class HudView {
 
   public show(): void {
     this.visible = true;
-    this.layer.classList.remove('hidden');
+    this.appliedSpreadGap = -1;
+    this.lastRadarRenderMs = 0;
+    setClass(this.layer, 'hidden', false);
     this.updatePointerLockBanner();
-    this.startAnimLoop();
+    this.renderRadar(performance.now());
   }
 
   public hide(): void {
@@ -1019,12 +1073,11 @@ export class HudView {
     this.roomLoadout = null;
     this.defuseOwnedPrimary = null;
     this.defuseOwnedSecondary = null;
-    this.layer.classList.add('hidden');
-    this.pointerLockBanner.classList.add('hidden');
+    setClass(this.layer, 'hidden', true);
+    setClass(this.pointerLockBanner, 'hidden', true);
     this.closeChatInput();
     this.closeBuyMenu();
     this.closeRadioMenu();
-    this.stopAnimLoop();
     this.resetMatchEffects();
   }
 
@@ -1053,8 +1106,14 @@ export class HudView {
   }
 
   public setMap(mapId: MapId | null): void {
-    this.currentMap = mapId ? (MAPS[mapId] ?? null) : null;
-    this.radarCaption.textContent = mapId ? getMapShortName(mapId) : '战术雷达';
+    const nextMap = mapId ? (MAPS[mapId] ?? null) : null;
+    if (nextMap === this.currentMap && (nextMap === null || this.radarMapCanvas !== null)) {
+      return;
+    }
+    this.currentMap = nextMap;
+    setText(this.radarCaption, mapId ? getMapShortName(mapId) : '战术雷达');
+    this.buildStaticRadarMap(nextMap);
+    this.lastRadarRenderMs = 0;
   }
 
   public setPointerLocked(locked: boolean): void {
@@ -1064,9 +1123,10 @@ export class HudView {
 
   public setTouchMode(enabled: boolean): void {
     this.touchMode = enabled;
-    this.deathHintEl.textContent = enabled
-      ? '点击右上角「菜单」切换武器配置'
-      : '按 B 切换武器配置';
+    setText(
+      this.deathHintEl,
+      enabled ? '点击右上角「菜单」切换武器配置' : '按 B 切换武器配置',
+    );
     this.updatePointerLockBanner();
   }
 
@@ -1102,12 +1162,12 @@ export class HudView {
     this.matchEnded = ended;
     if (ended) {
       this.spectating = false;
-      this.deathBannerEl.classList.add('hidden');
-      this.scopeEl.classList.add('hidden');
-      this.smokeOverlay.style.opacity = '0';
-      this.bombPromptEl.classList.add('hidden');
-      this.bombProgressEl.classList.add('hidden');
-      this.spectatorBannerEl.classList.add('hidden');
+      setClass(this.deathBannerEl, 'hidden', true);
+      setClass(this.scopeEl, 'hidden', true);
+      setStyleProp(this.smokeOverlay, 'opacity', '0');
+      setClass(this.bombPromptEl, 'hidden', true);
+      setClass(this.bombProgressEl, 'hidden', true);
+      setClass(this.spectatorBannerEl, 'hidden', true);
       this.closeBuyMenu();
       this.closeRadioMenu();
     }
@@ -1213,10 +1273,10 @@ export class HudView {
       tierClass = 'mk-5';
     }
 
-    this.multiKillMainEl.textContent = mainText;
-    this.multiKillSubEl.textContent = subText;
-    this.multiKillEl.className = `hud-multikill ${tierClass}`;
-    this.multiKillEl.style.opacity = '1';
+    setText(this.multiKillMainEl, mainText);
+    setText(this.multiKillSubEl, subText);
+    setClassName(this.multiKillEl, `hud-multikill ${tierClass}`);
+    setStyleProp(this.multiKillEl, 'opacity', '1');
   }
 
   public showRoundBanner(
@@ -1225,16 +1285,16 @@ export class HudView {
     roundNumber: number,
   ): void {
     this.roundBannerUntil = performance.now() + 3800;
-    this.roundBannerEl.className = `hud-round-banner round-win-${winner}`;
+    setClassName(this.roundBannerEl, `hud-round-banner round-win-${winner}`);
     if (winner === 'ct') {
-      this.roundBannerTitleEl.textContent = `CT 蓝方赢得第 ${roundNumber} 回合`;
+      setText(this.roundBannerTitleEl, `CT 蓝方赢得第 ${roundNumber} 回合`);
     } else if (winner === 't') {
-      this.roundBannerTitleEl.textContent = `T 橙方赢得第 ${roundNumber} 回合`;
+      setText(this.roundBannerTitleEl, `T 橙方赢得第 ${roundNumber} 回合`);
     } else {
-      this.roundBannerTitleEl.textContent = `第 ${roundNumber} 回合平局`;
+      setText(this.roundBannerTitleEl, `第 ${roundNumber} 回合平局`);
     }
-    this.roundBannerSubEl.textContent = roundReasonText(reason);
-    this.roundBannerEl.style.opacity = '1';
+    setText(this.roundBannerSubEl, roundReasonText(reason));
+    setStyleProp(this.roundBannerEl, 'opacity', '1');
   }
 
   public addRadarBeacon(pos: Vec3, team: Team = 'ct', label?: string): void {
@@ -1290,22 +1350,25 @@ export class HudView {
     this.flashStart = 0;
     this.flashDurationMs = 0;
     this.flashIntensity = 0;
-    this.flashOverlay.style.opacity = '0';
-    this.smokeOverlay.style.opacity = '0';
+    setStyleProp(this.flashOverlay, 'opacity', '0');
+    setStyleProp(this.smokeOverlay, 'opacity', '0');
     this.defuseOwnedPrimary = null;
     this.defuseOwnedSecondary = null;
     this.hurtVignetteUntil = 0;
-    this.hurtVignette.style.opacity = '0';
+    setStyleProp(this.hurtVignette, 'opacity', '0');
     this.hitmarkerStart = 0;
-    this.hitmarkerEl.style.opacity = '0';
+    setStyleProp(this.hitmarkerEl, 'opacity', '0');
     this.multiKillUntil = 0;
-    this.multiKillEl.classList.add('hidden');
+    setClass(this.multiKillEl, 'hidden', true);
     this.roundBannerUntil = 0;
-    this.roundBannerEl.classList.add('hidden');
-    this.bombPromptEl.classList.add('hidden');
-    this.bombProgressEl.classList.add('hidden');
+    setClass(this.roundBannerEl, 'hidden', true);
+    setClass(this.bombPromptEl, 'hidden', true);
+    setClass(this.bombProgressEl, 'hidden', true);
+    setClass(this.reloadWrapEl, 'reload-active', false);
+    setStyleProp(this.reloadFillEl, 'transform', 'scaleX(0)');
     this.currentBombTouchAction = null;
     this.currentBuyAvailable = false;
+    this.lastRadarRenderMs = 0;
     for (const arc of this.damageArcs) {
       arc.el.remove();
     }
@@ -1313,8 +1376,8 @@ export class HudView {
     this.radarPings = [];
     this.radarBeacons = [];
     this.deathContext = null;
-    this.deathBannerEl.classList.add('hidden');
-    this.spectatorBannerEl.classList.add('hidden');
+    setClass(this.deathBannerEl, 'hidden', true);
+    setClass(this.spectatorBannerEl, 'hidden', true);
     for (const item of this.killItems) {
       item.el.remove();
     }
@@ -1334,10 +1397,15 @@ export class HudView {
     this.lastLocalPlayer = localPlayer;
     this.lastPlayers = players;
     this.lastBomb = state.bomb ?? null;
-    this.lastSmokes = state.smokes ?? [];
+    this.lastSmokes = state.smokes ?? EMPTY_SMOKES;
 
-    if (state.loadout) {
-      this.currentLoadout = { ...state.loadout };
+    if (
+      state.loadout &&
+      (state.loadout.primary !== this.currentLoadout.primary ||
+        state.loadout.secondary !== this.currentLoadout.secondary)
+    ) {
+      this.currentLoadout.primary = state.loadout.primary;
+      this.currentLoadout.secondary = state.loadout.secondary;
     }
 
     if (match) {
@@ -1352,9 +1420,15 @@ export class HudView {
       this.localPlayerId = localPlayer.id;
       this.lastLocalTeam = localPlayer.team;
       this.lastLocalScoped = localPlayer.scoped && localPlayer.alive;
-      this.lastLocalPos = state.localPos
-        ? { ...state.localPos }
-        : { x: localPlayer.x, y: localPlayer.y, z: localPlayer.z };
+      if (state.localPos) {
+        this.lastLocalPos.x = state.localPos.x;
+        this.lastLocalPos.y = state.localPos.y;
+        this.lastLocalPos.z = state.localPos.z;
+      } else {
+        this.lastLocalPos.x = localPlayer.x;
+        this.lastLocalPos.y = localPlayer.y;
+        this.lastLocalPos.z = localPlayer.z;
+      }
       this.lastLocalYaw = state.localYaw ?? localPlayer.yaw;
 
       const isSpectator = localPlayer.team === 'spec';
@@ -1386,10 +1460,7 @@ export class HudView {
         if (localPlayer.activeSlot === 1 && localPlayer.weaponId !== this.currentLoadout.primary) {
           const w = WEAPONS[localPlayer.weaponId];
           if (w && w.slot === 1) {
-            this.currentLoadout = {
-              ...this.currentLoadout,
-              primary: localPlayer.weaponId as Loadout['primary'],
-            };
+            this.currentLoadout.primary = localPlayer.weaponId as Loadout['primary'];
           }
         } else if (
           localPlayer.activeSlot === 2 &&
@@ -1397,10 +1468,7 @@ export class HudView {
         ) {
           const w = WEAPONS[localPlayer.weaponId];
           if (w && w.slot === 2) {
-            this.currentLoadout = {
-              ...this.currentLoadout,
-              secondary: localPlayer.weaponId as Loadout['secondary'],
-            };
+            this.currentLoadout.secondary = localPlayer.weaponId as Loadout['secondary'];
           }
         }
       }
@@ -1411,10 +1479,10 @@ export class HudView {
 
       // Scope, smoke fog & crosshair visibility
       const showScope = !isSpectator && localPlayer.alive && localPlayer.scoped && !this.matchEnded;
-      this.scopeEl.classList.toggle('hidden', !showScope);
+      setClass(this.scopeEl, 'hidden', !showScope);
       const showCrosshair =
         !isSpectator && localPlayer.alive && !localPlayer.scoped && !this.matchEnded;
-      this.crosshairEl.classList.toggle('hidden', !showCrosshair);
+      setClass(this.crosshairEl, 'hidden', !showCrosshair);
       this.updateSmokeOverlay(localPlayer, players);
 
       // Snapshot flash fallback
@@ -1426,8 +1494,8 @@ export class HudView {
         }
       }
 
-      this.vitalityEl.classList.toggle('hidden', isSpectator);
-      this.weaponDockEl.classList.toggle('hidden', isSpectator);
+      setClass(this.vitalityEl, 'hidden', isSpectator);
+      setClass(this.weaponDockEl, 'hidden', isSpectator);
 
       if (!isSpectator) {
         this.updateVitality(localPlayer, Boolean(state.spawnProtected), match);
@@ -1446,15 +1514,19 @@ export class HudView {
         this.spectating = false;
         this.updatePointerLockBanner();
       }
-      this.scopeEl.classList.add('hidden');
-      this.smokeOverlay.style.opacity = '0';
-      this.crosshairEl.classList.add('hidden');
-      this.deathBannerEl.classList.add('hidden');
-      this.spectatorBannerEl.classList.add('hidden');
-      this.bombPromptEl.classList.add('hidden');
-      this.bombProgressEl.classList.add('hidden');
+      setClass(this.scopeEl, 'hidden', true);
+      setStyleProp(this.smokeOverlay, 'opacity', '0');
+      setClass(this.crosshairEl, 'hidden', true);
+      setClass(this.deathBannerEl, 'hidden', true);
+      setClass(this.spectatorBannerEl, 'hidden', true);
+      setClass(this.bombPromptEl, 'hidden', true);
+      setClass(this.bombProgressEl, 'hidden', true);
       this.currentBombTouchAction = null;
       this.currentBuyAvailable = false;
+    }
+
+    if (this.visible) {
+      this.renderFrameEffects(performance.now(), state.dt ?? 1 / 60);
     }
   }
 
@@ -1621,8 +1693,8 @@ export class HudView {
     this.chatContainerEl.classList.add('chat-open');
     this.chatInputRowEl.classList.remove('hidden');
     for (const item of this.chatItems) {
-      item.el.style.opacity = '1';
-      item.el.style.display = '';
+      setStyleProp(item.el, 'opacity', '1');
+      setStyleProp(item.el, 'display', '');
     }
     this.chatMessagesEl.scrollTop = this.chatMessagesEl.scrollHeight;
     this.chatInputEl.value = '';
@@ -1647,9 +1719,10 @@ export class HudView {
   }
 
   public dispose(): void {
-    this.stopAnimLoop();
     this.resetMatchEffects();
     this.clearChat();
+    this.radarMapCanvas = null;
+    this.radarFovGrad = null;
     this.layer.remove();
     this.pointerLockBanner.remove();
     this.buyModalLayer.remove();
@@ -1667,7 +1740,7 @@ export class HudView {
       !this.touchEditorOpen &&
       !this.spectating &&
       !this.matchEnded;
-    this.pointerLockBanner.classList.toggle('hidden', !shouldShow);
+    setClass(this.pointerLockBanner, 'hidden', !shouldShow);
   }
 
   private updateSmokeOverlay(
@@ -1675,7 +1748,7 @@ export class HudView {
     players: readonly PlayerSnapshot[],
   ): void {
     if (this.matchEnded || this.lastSmokes.length === 0) {
-      this.smokeOverlay.style.opacity = '0';
+      setStyleProp(this.smokeOverlay, 'opacity', '0');
       return;
     }
 
@@ -1721,7 +1794,7 @@ export class HudView {
       }
     }
 
-    this.smokeOverlay.style.opacity = maxDensity > 0.002 ? maxDensity.toFixed(3) : '0';
+    setStyleProp(this.smokeOverlay, 'opacity', maxDensity > 0.002 ? maxDensity.toFixed(3) : '0');
   }
 
   private updateTopBar(
@@ -1730,37 +1803,50 @@ export class HudView {
     players: readonly PlayerSnapshot[],
     bomb: BombSnapshot | null,
   ): void {
-    this.timerEl.classList.remove('timer-urgent', 'timer-c4-armed');
+    let timerUrgent = false;
+    let timerC4Armed = false;
 
     if (match.mode === 'defuse') {
-      this.topLeftBox.className = 'hud-score-box score-ct';
-      this.topLeftLabel.textContent = 'CT 回合';
-      this.topLeftVal.className = 'hud-score-value team-text-ct tabular';
-      this.topLeftVal.textContent = String(match.scores.ct);
+      setClassName(this.topLeftBox, 'hud-score-box score-ct');
+      setText(this.topLeftLabel, 'CT 回合');
+      setClassName(this.topLeftVal, 'hud-score-value team-text-ct tabular');
+      setText(this.topLeftVal, String(match.scores.ct));
 
-      this.topRightBox.className = 'hud-score-box score-t';
-      this.topRightLabel.textContent = 'T 回合';
-      this.topRightVal.className = 'hud-score-value team-text-t tabular';
-      this.topRightVal.textContent = String(match.scores.t);
+      setClassName(this.topRightBox, 'hud-score-box score-t');
+      setText(this.topRightLabel, 'T 回合');
+      setClassName(this.topRightVal, 'hud-score-value team-text-t tabular');
+      setText(this.topRightVal, String(match.scores.t));
 
       if (bomb?.state === 'planted') {
-        this.timerEl.textContent = `C4 ${formatMatchTime(bomb.fuseRemainingSec)}`;
-        this.timerEl.classList.add('timer-urgent', 'timer-c4-armed');
-        this.matchMetaEl.textContent = `已安放于 ${bomb.site ?? ''} 点 · 第 ${match.roundNumber}/${match.maxRounds} 回合`;
-      } else if (match.roundPhase === 'buy') {
-        this.timerEl.textContent = formatMatchTime(match.roundTimerSec);
-        this.matchMetaEl.textContent = `第 ${match.roundNumber} 回合 · 购买期 ${Math.ceil(match.buyTimeRemainingSec)}s`;
-      } else if (match.roundPhase === 'round_end') {
-        this.timerEl.textContent = formatMatchTime(match.roundTimerSec);
-        this.matchMetaEl.textContent = `第 ${match.roundNumber} 回合结算 · 目标 ${match.scoreLimit} 胜`;
-      } else {
-        this.timerEl.textContent = formatMatchTime(match.roundTimerSec);
-        this.timerEl.classList.toggle(
-          'timer-urgent',
-          match.roundTimerSec > 0 && match.roundTimerSec <= 20,
+        setText(this.timerEl, `C4 ${formatMatchTime(bomb.fuseRemainingSec)}`);
+        timerUrgent = true;
+        timerC4Armed = true;
+        setText(
+          this.matchMetaEl,
+          `已安放于 ${bomb.site ?? ''} 点 · 第 ${match.roundNumber}/${match.maxRounds} 回合`,
         );
-        this.matchMetaEl.textContent = `第 ${match.roundNumber}/${match.maxRounds} 回合 · ${getMapShortName(match.mapId)}`;
+      } else if (match.roundPhase === 'buy') {
+        setText(this.timerEl, formatMatchTime(match.roundTimerSec));
+        setText(
+          this.matchMetaEl,
+          `第 ${match.roundNumber} 回合 · 购买期 ${Math.ceil(match.buyTimeRemainingSec)}s`,
+        );
+      } else if (match.roundPhase === 'round_end') {
+        setText(this.timerEl, formatMatchTime(match.roundTimerSec));
+        setText(
+          this.matchMetaEl,
+          `第 ${match.roundNumber} 回合结算 · 目标 ${match.scoreLimit} 胜`,
+        );
+      } else {
+        setText(this.timerEl, formatMatchTime(match.roundTimerSec));
+        timerUrgent = match.roundTimerSec > 0 && match.roundTimerSec <= 20;
+        setText(
+          this.matchMetaEl,
+          `第 ${match.roundNumber}/${match.maxRounds} 回合 · ${getMapShortName(match.mapId)}`,
+        );
       }
+      setClass(this.timerEl, 'timer-urgent', timerUrgent);
+      setClass(this.timerEl, 'timer-c4-armed', timerC4Armed);
       return;
     }
 
@@ -1770,75 +1856,113 @@ export class HudView {
       const myLvIdx = levelNum - 1;
       const curWep = GUN_GAME_LADDER[myLvIdx];
       const nextWep = myLvIdx + 1 < maxLv ? GUN_GAME_LADDER[myLvIdx + 1] : null;
-      const activePlayers = players.filter((p) => p.team !== 'spec');
-      const leader = [...activePlayers].sort(
-        (a, b) => b.gunGameLevel - a.gunGameLevel || b.kills - a.kills,
-      )[0];
+      let leader: PlayerSnapshot | null = null;
+      for (let i = 0; i < players.length; i++) {
+        const p = players[i];
+        if (p.team === 'spec') continue;
+        if (
+          !leader ||
+          p.gunGameLevel > leader.gunGameLevel ||
+          (p.gunGameLevel === leader.gunGameLevel && p.kills > leader.kills)
+        ) {
+          leader = p;
+        }
+      }
 
-      this.timerEl.textContent = formatMatchTime(match.timeRemainingSec);
-      this.timerEl.classList.toggle(
-        'timer-urgent',
-        match.timeRemainingSec > 0 && match.timeRemainingSec <= 30,
+      setText(this.timerEl, formatMatchTime(match.timeRemainingSec));
+      timerUrgent = match.timeRemainingSec > 0 && match.timeRemainingSec <= 30;
+      setClass(this.timerEl, 'timer-urgent', timerUrgent);
+      setClass(this.timerEl, 'timer-c4-armed', false);
+
+      setClassName(this.topLeftBox, 'hud-score-box score-ffa-left');
+      setText(this.topLeftLabel, '武器进度');
+      setClassName(this.topLeftVal, 'hud-score-value team-text-ffa tabular');
+      setText(this.topLeftVal, `Lv${levelNum}/${maxLv}`);
+
+      setClassName(this.topRightBox, 'hud-score-box score-ffa-right');
+      setText(this.topRightLabel, '领跑进度');
+      setClassName(this.topRightVal, 'hud-score-value team-text-t tabular');
+      setText(
+        this.topRightVal,
+        leader ? `Lv${Math.max(1, Math.min(maxLv, leader.gunGameLevel || 1))}` : '-',
       );
 
-      this.topLeftBox.className = 'hud-score-box score-ffa-left';
-      this.topLeftLabel.textContent = '武器进度';
-      this.topLeftVal.className = 'hud-score-value team-text-ffa tabular';
-      this.topLeftVal.textContent = `Lv${levelNum}/${maxLv}`;
-
-      this.topRightBox.className = 'hud-score-box score-ffa-right';
-      this.topRightLabel.textContent = '领跑进度';
-      this.topRightVal.className = 'hud-score-value team-text-t tabular';
-      this.topRightVal.textContent = leader
-        ? `Lv${Math.max(1, Math.min(maxLv, leader.gunGameLevel || 1))}`
-        : '-';
-
-      this.matchMetaEl.textContent = nextWep
-        ? `${getWeaponShortLabel(curWep)} → ${getWeaponShortLabel(nextWep)}`
-        : `终极 ${getWeaponShortLabel(curWep)} 决胜！`;
+      setText(
+        this.matchMetaEl,
+        nextWep
+          ? `${getWeaponShortLabel(curWep)} → ${getWeaponShortLabel(nextWep)}`
+          : `终极 ${getWeaponShortLabel(curWep)} 决胜！`,
+      );
       return;
     }
 
-    this.timerEl.textContent = formatMatchTime(match.timeRemainingSec);
-    this.timerEl.classList.toggle(
-      'timer-urgent',
-      match.timeRemainingSec > 0 && match.timeRemainingSec <= 30,
-    );
+    setText(this.timerEl, formatMatchTime(match.timeRemainingSec));
+    timerUrgent = match.timeRemainingSec > 0 && match.timeRemainingSec <= 30;
+    setClass(this.timerEl, 'timer-urgent', timerUrgent);
+    setClass(this.timerEl, 'timer-c4-armed', false);
 
     if (match.mode === 'tdm') {
-      this.topLeftBox.className = 'hud-score-box score-ct';
-      this.topLeftLabel.textContent = 'CT 蓝方';
-      this.topLeftVal.className = 'hud-score-value team-text-ct tabular';
-      this.topLeftVal.textContent = String(match.scores.ct);
+      setClassName(this.topLeftBox, 'hud-score-box score-ct');
+      setText(this.topLeftLabel, 'CT 蓝方');
+      setClassName(this.topLeftVal, 'hud-score-value team-text-ct tabular');
+      setText(this.topLeftVal, String(match.scores.ct));
 
-      this.topRightBox.className = 'hud-score-box score-t';
-      this.topRightLabel.textContent = 'T 橙方';
-      this.topRightVal.className = 'hud-score-value team-text-t tabular';
-      this.topRightVal.textContent = String(match.scores.t);
+      setClassName(this.topRightBox, 'hud-score-box score-t');
+      setText(this.topRightLabel, 'T 橙方');
+      setClassName(this.topRightVal, 'hud-score-value team-text-t tabular');
+      setText(this.topRightVal, String(match.scores.t));
 
-      this.matchMetaEl.textContent = `${getMapShortName(match.mapId)} · 目标 ${match.scoreLimit} 击杀`;
+      setText(
+        this.matchMetaEl,
+        `${getMapShortName(match.mapId)} · 目标 ${match.scoreLimit} 击杀`,
+      );
     } else {
-      const combatPlayers = players.filter((p) => p.team !== 'spec');
-      const sorted = [...combatPlayers].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
-      const leader = sorted[0];
-      const selfRank = localPlayer
-        ? sorted.findIndex((p) => p.id === localPlayer.id) + 1
-        : 0;
+      let leader: PlayerSnapshot | null = null;
+      let betterCount = 0;
+      let selfFound = false;
+      const selfId = localPlayer?.id ?? null;
       const selfKills = localPlayer ? localPlayer.kills : 0;
+      const selfDeaths = localPlayer ? localPlayer.deaths : 0;
 
-      this.topLeftBox.className = 'hud-score-box score-ffa-left';
-      this.topLeftLabel.textContent = '我的击杀';
-      this.topLeftVal.className = 'hud-score-value team-text-ffa tabular';
-      this.topLeftVal.textContent = `${selfKills}/${match.scoreLimit}`;
+      for (let i = 0; i < players.length; i++) {
+        const p = players[i];
+        if (p.team === 'spec') continue;
+        if (
+          !leader ||
+          p.kills > leader.kills ||
+          (p.kills === leader.kills && p.deaths < leader.deaths)
+        ) {
+          leader = p;
+        }
+        if (selfId !== null) {
+          if (p.id === selfId) {
+            selfFound = true;
+          } else if (
+            p.kills > selfKills ||
+            (p.kills === selfKills && p.deaths < selfDeaths)
+          ) {
+            betterCount++;
+          }
+        }
+      }
+      const selfRank = selfFound ? betterCount + 1 : 0;
 
-      this.topRightBox.className = 'hud-score-box score-ffa-right';
-      this.topRightLabel.textContent = '当前排名';
-      this.topRightVal.className = 'hud-score-value team-text-ct tabular';
-      this.topRightVal.textContent = selfRank > 0 ? `#${selfRank}` : '-';
+      setClassName(this.topLeftBox, 'hud-score-box score-ffa-left');
+      setText(this.topLeftLabel, '我的击杀');
+      setClassName(this.topLeftVal, 'hud-score-value team-text-ffa tabular');
+      setText(this.topLeftVal, `${selfKills}/${match.scoreLimit}`);
 
-      this.matchMetaEl.textContent = leader
-        ? `领跑: ${leader.name} (${leader.kills})`
-        : `${getMapShortName(match.mapId)} · 个人混战`;
+      setClassName(this.topRightBox, 'hud-score-box score-ffa-right');
+      setText(this.topRightLabel, '当前排名');
+      setClassName(this.topRightVal, 'hud-score-value team-text-ct tabular');
+      setText(this.topRightVal, selfRank > 0 ? `#${selfRank}` : '-');
+
+      setText(
+        this.matchMetaEl,
+        leader
+          ? `领跑: ${leader.name} (${leader.kills})`
+          : `${getMapShortName(match.mapId)} · 个人混战`,
+      );
     }
   }
 
@@ -1848,26 +1972,27 @@ export class HudView {
     match: MatchState | null,
   ): void {
     const hp = Math.max(0, Math.round(player.alive ? player.hp : 0));
-    this.hpValueEl.textContent = String(hp);
-    this.hpFillEl.style.width = `${Math.min(100, hp)}%`;
+    setText(this.hpValueEl, String(hp));
+    const hpRatio = Math.max(0, Math.min(1, hp / 100));
+    setStyleProp(this.hpFillEl, 'transform', `scaleX(${hpRatio.toFixed(3)})`);
 
     const isLow = player.alive && hp > 0 && hp < 30;
-    this.vitalityEl.classList.toggle('hp-low', isLow);
+    setClass(this.vitalityEl, 'hp-low', isLow);
 
-    this.teamBadgeEl.className = teamBadgeClass(player.team);
-    this.teamBadgeEl.textContent = teamShortLabel(player.team);
+    setClassName(this.teamBadgeEl, teamBadgeClass(player.team));
+    setText(this.teamBadgeEl, teamShortLabel(player.team));
 
-    this.spawnProtEl.classList.toggle('hidden', !(spawnProtected && player.alive));
+    setClass(this.spawnProtEl, 'hidden', !(spawnProtected && player.alive));
 
     const armor = Math.max(0, Math.round(player.armor ?? 0));
-    this.armorValEl.textContent = `甲 ${armor}`;
-    this.armorValEl.style.color = armor > 0 ? 'var(--ct)' : 'var(--text-muted)';
-    this.helmetTagEl.classList.toggle('hidden', !(armor > 0 && player.hasHelmet));
+    setText(this.armorValEl, `甲 ${armor}`);
+    setStyleProp(this.armorValEl, 'color', armor > 0 ? 'var(--ct)' : 'var(--text-muted)');
+    setClass(this.helmetTagEl, 'hidden', !(armor > 0 && player.hasHelmet));
 
     const showMoney = match?.mode === 'defuse';
-    this.moneyBadgeEl.classList.toggle('hidden', !showMoney);
+    setClass(this.moneyBadgeEl, 'hidden', !showMoney);
     if (showMoney) {
-      this.moneyBadgeEl.textContent = `$${Math.max(0, Math.round(player.money ?? 0))}`;
+      setText(this.moneyBadgeEl, `$${Math.max(0, Math.round(player.money ?? 0))}`);
     }
   }
 
@@ -1903,17 +2028,17 @@ export class HudView {
     if (slot1) {
       if (match?.mode === 'gungame' && player) {
         const levelNum = Math.max(1, Math.min(GUN_GAME_LADDER.length, player.gunGameLevel || 1));
-        slot1.textContent = getWeaponShortLabel(GUN_GAME_LADDER[levelNum - 1]);
+        setText(slot1, getWeaponShortLabel(GUN_GAME_LADDER[levelNum - 1]));
       } else if (match?.mode === 'defuse' && player && player.hasPrimary === false) {
-        slot1.textContent = '无主武器';
+        setText(slot1, '无主武器');
       } else {
         const primaryId = this.resolveOwnedPrimary(player, match) ?? this.currentLoadout.primary;
-        slot1.textContent = getWeaponShortLabel(primaryId);
+        setText(slot1, getWeaponShortLabel(primaryId));
       }
     }
     const slot2 = this.slotNameElements.get(2);
     if (slot2) {
-      slot2.textContent = getWeaponShortLabel(this.resolveOwnedSecondary(player, match));
+      setText(slot2, getWeaponShortLabel(this.resolveOwnedSecondary(player, match)));
     }
   }
 
@@ -1921,17 +2046,18 @@ export class HudView {
     this.updateSlotLabels(match, player);
 
     const wepDef = WEAPONS[player.weaponId];
-    this.weaponNameEl.textContent = getWeaponDisplayName(player.weaponId);
+    setText(this.weaponNameEl, getWeaponDisplayName(player.weaponId));
 
-    this.ammoMagEl.classList.remove('ammo-low', 'ammo-empty');
+    let ammoLow = false;
+    let ammoEmpty = false;
     if (wepDef.kind === 'melee') {
-      this.ammoMagEl.textContent = '∞';
-      this.ammoSepEl.classList.add('hidden');
-      this.ammoReserveEl.classList.add('hidden');
+      setText(this.ammoMagEl, '∞');
+      setClass(this.ammoSepEl, 'hidden', true);
+      setClass(this.ammoReserveEl, 'hidden', true);
     } else if (wepDef.kind === 'c4') {
-      this.ammoMagEl.textContent = 'C4';
-      this.ammoSepEl.classList.add('hidden');
-      this.ammoReserveEl.classList.add('hidden');
+      setText(this.ammoMagEl, 'C4');
+      setClass(this.ammoSepEl, 'hidden', true);
+      setClass(this.ammoReserveEl, 'hidden', true);
     } else if (wepDef.kind === 'grenade') {
       const count =
         player.weaponId === 'he'
@@ -1945,40 +2071,43 @@ export class HudView {
             : player.hasSmoke
               ? 1
               : 0;
-      this.ammoMagEl.textContent = String(count);
-      if (count === 0) this.ammoMagEl.classList.add('ammo-empty');
-      this.ammoSepEl.classList.add('hidden');
-      this.ammoReserveEl.classList.add('hidden');
+      setText(this.ammoMagEl, String(count));
+      ammoEmpty = count === 0;
+      setClass(this.ammoSepEl, 'hidden', true);
+      setClass(this.ammoReserveEl, 'hidden', true);
     } else {
-      this.ammoMagEl.textContent = String(player.ammoInMag);
-      this.ammoSepEl.classList.remove('hidden');
-      this.ammoReserveEl.classList.remove('hidden');
-      this.ammoReserveEl.textContent = String(player.ammoReserve);
+      setText(this.ammoMagEl, String(player.ammoInMag));
+      setClass(this.ammoSepEl, 'hidden', false);
+      setClass(this.ammoReserveEl, 'hidden', false);
+      setText(this.ammoReserveEl, String(player.ammoReserve));
       if (player.ammoInMag === 0) {
-        this.ammoMagEl.classList.add('ammo-empty');
+        ammoEmpty = true;
       } else if (wepDef.magSize > 0 && player.ammoInMag <= Math.ceil(wepDef.magSize * 0.25)) {
-        this.ammoMagEl.classList.add('ammo-low');
+        ammoLow = true;
       }
     }
+    setClass(this.ammoMagEl, 'ammo-low', ammoLow);
+    setClass(this.ammoMagEl, 'ammo-empty', ammoEmpty);
 
-    // Reload bar
+    // Reload bar (fixed placeholder, GPU scaleX transform, zero layout reflow)
     if (player.reloading && wepDef.reloadTimeSec > 0) {
-      this.reloadWrapEl.classList.remove('hidden');
+      setClass(this.reloadWrapEl, 'reload-active', true);
       const rem = Math.max(0, player.reloadRemainingSec);
-      const pct = Math.max(0, Math.min(100, (1 - rem / wepDef.reloadTimeSec) * 100));
-      this.reloadTimeEl.textContent = `${rem.toFixed(1)}s`;
-      this.reloadFillEl.style.width = `${pct.toFixed(1)}%`;
+      const ratio = Math.max(0, Math.min(1, 1 - rem / wepDef.reloadTimeSec));
+      setText(this.reloadTimeEl, `${rem.toFixed(1)}s`);
+      setStyleProp(this.reloadFillEl, 'transform', `scaleX(${ratio.toFixed(4)})`);
     } else {
-      this.reloadWrapEl.classList.add('hidden');
+      setClass(this.reloadWrapEl, 'reload-active', false);
+      setStyleProp(this.reloadFillEl, 'transform', 'scaleX(0)');
     }
 
     // 1-7 Slot strip
     const heCountEl = this.slotCountElements.get(4);
-    if (heCountEl) heCountEl.textContent = player.hasHe ? '1' : '0';
+    if (heCountEl) setText(heCountEl, player.hasHe ? '1' : '0');
     const flashCountEl = this.slotCountElements.get(5);
-    if (flashCountEl) flashCountEl.textContent = player.hasFlash ? '1' : '0';
+    if (flashCountEl) setText(flashCountEl, player.hasFlash ? '1' : '0');
     const smokeCountEl = this.slotCountElements.get(6);
-    if (smokeCountEl) smokeCountEl.textContent = player.hasSmoke ? '1' : '0';
+    if (smokeCountEl) setText(smokeCountEl, player.hasSmoke ? '1' : '0');
 
     const preset = match?.weaponPreset ?? 'all';
     const isGunGame = match?.mode === 'gungame';
@@ -1986,20 +2115,20 @@ export class HudView {
 
     for (const [slot, el] of this.slotElements.entries()) {
       if (slot === 7) {
-        el.classList.toggle('hidden', !player.hasC4);
+        setClass(el, 'hidden', !player.hasC4);
       } else if (isGunGame) {
-        el.classList.toggle('hidden', slot !== player.activeSlot && slot !== 3);
+        setClass(el, 'hidden', slot !== player.activeSlot && slot !== 3);
       } else {
         const allowed = isSlotAllowedByPreset(preset, slot);
-        el.classList.toggle('hidden', !allowed);
+        setClass(el, 'hidden', !allowed);
       }
-      el.classList.toggle('active', player.activeSlot === slot);
+      setClass(el, 'active', player.activeSlot === slot);
       const depleted =
         (slot === 1 && missingDefusePrimary) ||
         (slot === 4 && !player.hasHe) ||
         (slot === 5 && !player.hasFlash) ||
         (slot === 6 && !player.hasSmoke);
-      el.classList.toggle('depleted', depleted);
+      setClass(el, 'depleted', depleted);
     }
   }
 
@@ -2011,8 +2140,8 @@ export class HudView {
     this.currentBombTouchAction = null;
 
     if (!match || match.mode !== 'defuse' || !player.alive || this.matchEnded) {
-      this.bombPromptEl.classList.add('hidden');
-      this.bombProgressEl.classList.add('hidden');
+      setClass(this.bombPromptEl, 'hidden', true);
+      setClass(this.bombProgressEl, 'hidden', true);
       return;
     }
 
@@ -2021,17 +2150,21 @@ export class HudView {
     const isDefusing = bomb?.defuserId === player.id && bomb.defuseProgress > 0.005;
 
     if (isPlanting && bomb) {
-      this.bombProgressEl.classList.remove('hidden');
-      this.bombProgressEl.className = 'hud-bomb-progress prog-plant';
-      this.bombProgressLabelEl.textContent = `正在安放 C4... ${Math.round(bomb.plantProgress * 100)}%`;
-      this.bombProgressFillEl.style.width = `${Math.min(100, bomb.plantProgress * 100).toFixed(1)}%`;
+      setClass(this.bombProgressEl, 'hidden', false);
+      setClass(this.bombProgressEl, 'prog-plant', true);
+      setClass(this.bombProgressEl, 'prog-defuse', false);
+      setText(this.bombProgressLabelEl, `正在安放 C4... ${Math.round(bomb.plantProgress * 100)}%`);
+      const ratio = Math.max(0, Math.min(1, bomb.plantProgress));
+      setStyleProp(this.bombProgressFillEl, 'transform', `scaleX(${ratio.toFixed(4)})`);
     } else if (isDefusing && bomb) {
-      this.bombProgressEl.classList.remove('hidden');
-      this.bombProgressEl.className = 'hud-bomb-progress prog-defuse';
-      this.bombProgressLabelEl.textContent = `正在拆除 C4... ${Math.round(bomb.defuseProgress * 100)}%`;
-      this.bombProgressFillEl.style.width = `${Math.min(100, bomb.defuseProgress * 100).toFixed(1)}%`;
+      setClass(this.bombProgressEl, 'hidden', false);
+      setClass(this.bombProgressEl, 'prog-plant', false);
+      setClass(this.bombProgressEl, 'prog-defuse', true);
+      setText(this.bombProgressLabelEl, `正在拆除 C4... ${Math.round(bomb.defuseProgress * 100)}%`);
+      const ratio = Math.max(0, Math.min(1, bomb.defuseProgress));
+      setStyleProp(this.bombProgressFillEl, 'transform', `scaleX(${ratio.toFixed(4)})`);
     } else {
-      this.bombProgressEl.classList.add('hidden');
+      setClass(this.bombProgressEl, 'hidden', true);
     }
 
     // Action prompt & contextual mobile touch action
@@ -2045,10 +2178,15 @@ export class HudView {
       const site = getBombSiteAt(this.currentMap, this.lastLocalPos);
       if (site) {
         this.currentBombTouchAction = 'plant';
-        this.bombPromptEl.textContent = this.touchMode
-          ? `已进入 ${site.name} · 按住「按住装包」安放 C4`
-          : `已进入 ${site.name} · 按住 E 安放 C4`;
-        this.bombPromptEl.className = 'hud-bomb-prompt prompt-plant';
+        setText(
+          this.bombPromptEl,
+          this.touchMode
+            ? `已进入 ${site.name} · 按住「按住装包」安放 C4`
+            : `已进入 ${site.name} · 按住 E 安放 C4`,
+        );
+        setClass(this.bombPromptEl, 'hidden', false);
+        setClass(this.bombPromptEl, 'prompt-plant', true);
+        setClass(this.bombPromptEl, 'prompt-defuse', false);
         return;
       }
     }
@@ -2061,15 +2199,20 @@ export class HudView {
       );
       if (dist <= 2.4) {
         this.currentBombTouchAction = 'defuse';
-        this.bombPromptEl.textContent = this.touchMode
-          ? `靠近 ${bomb.site ?? ''} 点 C4 · 按住「按住拆包」拆除`
-          : `靠近 ${bomb.site ?? ''} 点 C4 · 按住 E 拆除`;
-        this.bombPromptEl.className = 'hud-bomb-prompt prompt-defuse';
+        setText(
+          this.bombPromptEl,
+          this.touchMode
+            ? `靠近 ${bomb.site ?? ''} 点 C4 · 按住「按住拆包」拆除`
+            : `靠近 ${bomb.site ?? ''} 点 C4 · 按住 E 拆除`,
+        );
+        setClass(this.bombPromptEl, 'hidden', false);
+        setClass(this.bombPromptEl, 'prompt-plant', false);
+        setClass(this.bombPromptEl, 'prompt-defuse', true);
         return;
       }
     }
 
-    this.bombPromptEl.classList.add('hidden');
+    setClass(this.bombPromptEl, 'hidden', true);
   }
 
   private updateBuyAvailability(player: PlayerSnapshot, match: MatchState | null): void {
@@ -2094,22 +2237,22 @@ export class HudView {
     const lp = this.lastLocalPlayer;
     const match = this.lastMatch;
     const money = Math.max(0, Math.round(lp?.money ?? 0));
-    this.buyMoneyEl.textContent = `$${money}`;
+    setText(this.buyMoneyEl, `$${money}`);
 
     const isDefuse = match?.mode === 'defuse';
     const buyTimeLeft = Math.max(0, Math.ceil(match?.buyTimeRemainingSec ?? 0));
     const canBuyNow = this.currentBuyAvailable && isDefuse;
 
     if (!isDefuse) {
-      this.buyStatusEl.textContent = '仅经典爆破模式开放商店';
+      setText(this.buyStatusEl, '仅经典爆破模式开放商店');
     } else if (!lp?.alive) {
-      this.buyStatusEl.textContent = '阵亡状态无法购买';
+      setText(this.buyStatusEl, '阵亡状态无法购买');
     } else if (buyTimeLeft <= 0) {
-      this.buyStatusEl.textContent = '本回合购买时间已结束';
+      setText(this.buyStatusEl, '本回合购买时间已结束');
     } else if (!canBuyNow) {
-      this.buyStatusEl.textContent = '需在己方出生点购买区内';
+      setText(this.buyStatusEl, '需在己方出生点购买区内');
     } else {
-      this.buyStatusEl.textContent = `购买期剩余 ${buyTimeLeft}s · 一键购买`;
+      setText(this.buyStatusEl, `购买期剩余 ${buyTimeLeft}s · 一键购买`);
     }
 
     for (const [item, ui] of this.buyItemButtons.entries()) {
@@ -2155,12 +2298,15 @@ export class HudView {
         }
       }
 
-      ui.priceEl.textContent = `$${price}`;
-      ui.statusEl.textContent = ownedLabel;
+      setText(ui.priceEl, `$${price}`);
+      setText(ui.statusEl, ownedLabel);
       const affordable = money >= price;
-      ui.btn.disabled = !canBuyNow || owned || !affordable;
-      ui.btn.classList.toggle('buy-owned', owned);
-      ui.btn.classList.toggle('buy-unaffordable', !owned && !affordable);
+      const shouldDisable = !canBuyNow || owned || !affordable;
+      if (ui.btn.disabled !== shouldDisable) {
+        ui.btn.disabled = shouldDisable;
+      }
+      setClass(ui.btn, 'buy-owned', owned);
+      setClass(ui.btn, 'buy-unaffordable', !owned && !affordable);
     }
   }
 
@@ -2172,113 +2318,114 @@ export class HudView {
     isDefuseDeadSpec: boolean,
   ): void {
     if (this.matchEnded) {
-      this.deathBannerEl.classList.add('hidden');
-      this.spectatorBannerEl.classList.add('hidden');
+      setClass(this.deathBannerEl, 'hidden', true);
+      setClass(this.spectatorBannerEl, 'hidden', true);
       return;
     }
 
     if (isSpectator || isDefuseDeadSpec) {
-      this.deathBannerEl.classList.add('hidden');
-      this.spectatorBannerEl.classList.remove('hidden');
+      setClass(this.deathBannerEl, 'hidden', true);
+      setClass(this.spectatorBannerEl, 'hidden', false);
 
       const target = player.spectatingTargetId
         ? players.find((p) => p.id === player.spectatingTargetId)
         : null;
       if (target) {
-        this.specTargetNameEl.className = `spec-target-name ${teamTextClass(target.team)}`;
-        this.specTargetNameEl.textContent = target.name;
-        this.specTargetMetaEl.textContent = `HP ${Math.round(target.hp)} · 甲 ${Math.round(target.armor)} · ${getWeaponDisplayName(target.weaponId)}${isDefuseDeadSpec ? ' · 等待下回合复活' : ''}`;
+        setClassName(this.specTargetNameEl, `spec-target-name ${teamTextClass(target.team)}`);
+        setText(this.specTargetNameEl, target.name);
+        setText(
+          this.specTargetMetaEl,
+          `HP ${Math.round(target.hp)} · 甲 ${Math.round(target.armor)} · ${getWeaponDisplayName(target.weaponId)}${isDefuseDeadSpec ? ' · 等待下回合复活' : ''}`,
+        );
       } else {
-        this.specTargetNameEl.className = 'spec-target-name';
-        this.specTargetNameEl.textContent = isDefuseDeadSpec
-          ? '本回合已阵亡，等待回合结束'
-          : '自由观战中（暂无存活目标）';
-        this.specTargetMetaEl.textContent = this.touchMode
-          ? '点击左右按钮切换观战视角'
-          : '左键 / 右键 / Space 切换观战目标';
+        setClassName(this.specTargetNameEl, 'spec-target-name');
+        setText(
+          this.specTargetNameEl,
+          isDefuseDeadSpec ? '本回合已阵亡，等待回合结束' : '自由观战中（暂无存活目标）',
+        );
+        setText(
+          this.specTargetMetaEl,
+          this.touchMode
+            ? '点击左右按钮切换观战视角'
+            : '左键 / 右键 / Space 切换观战目标',
+        );
       }
       return;
     }
 
-    this.spectatorBannerEl.classList.add('hidden');
+    setClass(this.spectatorBannerEl, 'hidden', true);
 
     if (player.alive) {
-      this.deathBannerEl.classList.add('hidden');
+      setClass(this.deathBannerEl, 'hidden', true);
       this.deathContext = null;
       return;
     }
 
-    this.deathBannerEl.classList.remove('hidden');
+    setClass(this.deathBannerEl, 'hidden', false);
     if (this.deathContext) {
-      this.deathKillerNameEl.className = teamTextClass(this.deathContext.killerTeam);
-      this.deathKillerNameEl.textContent = this.deathContext.killerName;
-      this.deathWeaponEl.textContent = getWeaponDisplayName(this.deathContext.weaponId);
-      this.deathWeaponEl.classList.remove('hidden');
-      this.deathHsEl.classList.toggle('hidden', !this.deathContext.headshot);
+      setClassName(this.deathKillerNameEl, teamTextClass(this.deathContext.killerTeam));
+      setText(this.deathKillerNameEl, this.deathContext.killerName);
+      setText(this.deathWeaponEl, getWeaponDisplayName(this.deathContext.weaponId));
+      setClass(this.deathWeaponEl, 'hidden', false);
+      setClass(this.deathHsEl, 'hidden', !this.deathContext.headshot);
     } else {
-      this.deathKillerNameEl.className = '';
-      this.deathKillerNameEl.textContent = '阵亡';
-      this.deathWeaponEl.classList.add('hidden');
-      this.deathHsEl.classList.add('hidden');
+      setClassName(this.deathKillerNameEl, '');
+      setText(this.deathKillerNameEl, '阵亡');
+      setClass(this.deathWeaponEl, 'hidden', true);
+      setClass(this.deathHsEl, 'hidden', true);
     }
-    this.deathTimerEl.textContent = `${Math.max(0, player.respawnTimerSec).toFixed(1)}s`;
-    if (match?.mode === 'gungame') {
-      this.deathHintEl.textContent = '军备竞赛模式：击杀对手自动升级武器';
-    }
+    setText(this.deathTimerEl, `${Math.max(0, player.respawnTimerSec).toFixed(1)}s`);
+    setText(
+      this.deathHintEl,
+      match?.mode === 'gungame'
+        ? '军备竞赛模式：击杀对手自动升级武器'
+        : this.touchMode
+          ? '点击右上角「菜单」切换武器配置'
+          : '按 B 切换武器配置',
+    );
   }
 
-  private startAnimLoop(): void {
-    if (this.rafId !== null) return;
-    const tick = (now: number): void => {
-      if (!this.visible) {
-        this.rafId = null;
-        return;
-      }
-      this.renderFrameEffects(now);
-      this.rafId = window.requestAnimationFrame(tick);
-    };
-    this.rafId = window.requestAnimationFrame(tick);
-  }
-
-  private stopAnimLoop(): void {
-    if (this.rafId !== null) {
-      window.cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+  private renderFrameEffects(now: number, dt: number): void {
+    // 1. Smooth crosshair spread gap (GPU translate3d CSS variable; skip write below 0.05px delta)
+    const gapDiff = this.targetSpreadGap - this.currentSpreadGap;
+    if (Math.abs(gapDiff) < 0.05) {
+      this.currentSpreadGap = this.targetSpreadGap;
+    } else {
+      const alpha = dt > 0 ? 1 - Math.exp(-19.7 * Math.min(0.1, dt)) : 0.28;
+      this.currentSpreadGap += gapDiff * alpha;
     }
-  }
-
-  private renderFrameEffects(now: number): void {
-    // 1. Smooth crosshair spread gap
-    this.currentSpreadGap += (this.targetSpreadGap - this.currentSpreadGap) * 0.28;
-    this.crosshairEl.style.setProperty('--xhair-gap', `${this.currentSpreadGap.toFixed(1)}px`);
+    if (Math.abs(this.currentSpreadGap - this.appliedSpreadGap) >= 0.05) {
+      this.appliedSpreadGap = this.currentSpreadGap;
+      setStyleProp(this.crosshairEl, '--xhair-gap', `${this.currentSpreadGap.toFixed(1)}px`);
+    }
 
     // 2. Hitmarker animation
     if (this.hitmarkerStart > 0) {
       const elapsed = now - this.hitmarkerStart;
       if (elapsed >= this.hitmarkerDuration) {
         this.hitmarkerStart = 0;
-        this.hitmarkerEl.style.opacity = '0';
+        setStyleProp(this.hitmarkerEl, 'opacity', '0');
       } else {
         const progress = elapsed / this.hitmarkerDuration;
         const opacity = Math.max(0, 1 - progress * progress);
         const startScale = this.hitmarkerHeadshot ? 1.48 : 1.12;
         const endScale = this.hitmarkerHeadshot ? 1.05 : 0.92;
         const scale = startScale + (endScale - startScale) * progress;
-        this.hitmarkerEl.style.opacity = opacity.toFixed(3);
-        this.hitmarkerEl.style.transform = `scale(${scale.toFixed(3)})`;
+        setStyleProp(this.hitmarkerEl, 'opacity', opacity.toFixed(3));
+        setStyleProp(this.hitmarkerEl, 'transform', `scale(${scale.toFixed(3)})`);
       }
     }
 
     // 3. Flashbang smooth whiteout decay
     const flashOp = this.computeFlashOpacity(now);
-    this.flashOverlay.style.opacity = flashOp > 0.002 ? flashOp.toFixed(3) : '0';
+    setStyleProp(this.flashOverlay, 'opacity', flashOp > 0.002 ? flashOp.toFixed(3) : '0');
 
     // 4. Hurt vignette
     if (now < this.hurtVignetteUntil) {
       const rem = (this.hurtVignetteUntil - now) / 360;
-      this.hurtVignette.style.opacity = Math.min(0.85, rem).toFixed(3);
+      setStyleProp(this.hurtVignette, 'opacity', Math.min(0.85, rem).toFixed(3));
     } else {
-      this.hurtVignette.style.opacity = '0';
+      setStyleProp(this.hurtVignette, 'opacity', '0');
     }
 
     // 5. Multi-kill & Round banners smooth fade-out
@@ -2286,23 +2433,25 @@ export class HudView {
       const rem = this.multiKillUntil - now;
       if (rem <= 0) {
         this.multiKillUntil = 0;
-        this.multiKillEl.classList.add('hidden');
+        setClass(this.multiKillEl, 'hidden', true);
       } else if (rem < 500) {
-        this.multiKillEl.style.opacity = Math.max(0, rem / 500).toFixed(2);
+        setStyleProp(this.multiKillEl, 'opacity', Math.max(0, rem / 500).toFixed(2));
       }
     }
     if (this.roundBannerUntil > 0) {
       const rem = this.roundBannerUntil - now;
       if (rem <= 0) {
         this.roundBannerUntil = 0;
-        this.roundBannerEl.classList.add('hidden');
+        setClass(this.roundBannerEl, 'hidden', true);
       } else if (rem < 550) {
-        this.roundBannerEl.style.opacity = Math.max(0, rem / 550).toFixed(2);
+        setStyleProp(this.roundBannerEl, 'opacity', Math.max(0, rem / 550).toFixed(2));
       }
     }
 
     // 6. Directional damage arcs
-    this.updateDamageArcs(now);
+    if (this.damageArcs.length > 0) {
+      this.updateDamageArcs(now);
+    }
 
     // 7. Killfeed auto-fade (6s)
     for (let i = this.killItems.length - 1; i >= 0; i--) {
@@ -2313,29 +2462,36 @@ export class HudView {
         this.killItems.splice(i, 1);
       } else if (age >= KILLFEED_LIFETIME_MS) {
         const fade = 1 - (age - KILLFEED_LIFETIME_MS) / KILLFEED_FADE_MS;
-        item.el.style.opacity = Math.max(0, fade).toFixed(2);
+        setStyleProp(item.el, 'opacity', Math.max(0, fade).toFixed(2));
       }
     }
 
     // 8. Chat/radio idle auto-fade
-    if (!this.chatOpen) {
+    if (!this.chatOpen && this.chatItems.length > 0) {
       for (const item of this.chatItems) {
         const age = now - item.createdAt;
         if (age > CHAT_VISIBLE_IDLE_MS + 1000) {
-          item.el.style.opacity = '0';
-          item.el.style.display = 'none';
+          setStyleProp(item.el, 'opacity', '0');
+          setStyleProp(item.el, 'display', 'none');
         } else if (age > CHAT_VISIBLE_IDLE_MS) {
-          item.el.style.display = '';
-          item.el.style.opacity = Math.max(0, 1 - (age - CHAT_VISIBLE_IDLE_MS) / 1000).toFixed(2);
+          setStyleProp(item.el, 'display', '');
+          setStyleProp(
+            item.el,
+            'opacity',
+            Math.max(0, 1 - (age - CHAT_VISIBLE_IDLE_MS) / 1000).toFixed(2),
+          );
         } else {
-          item.el.style.display = '';
-          item.el.style.opacity = '1';
+          setStyleProp(item.el, 'display', '');
+          setStyleProp(item.el, 'opacity', '1');
         }
       }
     }
 
-    // 9. Tactical radar render
-    this.renderRadar(now);
+    // 9. Tactical radar render (throttled to 30Hz using pre-rendered offscreen map canvas)
+    if (now - this.lastRadarRenderMs >= RADAR_MIN_INTERVAL_MS) {
+      this.lastRadarRenderMs = now;
+      this.renderRadar(now);
+    }
   }
 
   private computeFlashOpacity(now: number): number {
@@ -2382,6 +2538,108 @@ export class HudView {
     }
   }
 
+  private buildStaticRadarMap(map: MapDef | null): void {
+    if (!map) {
+      this.radarMapCanvas = null;
+      return;
+    }
+
+    const b = map.bounds;
+    const padM = 1;
+    const originX = b.minX - padM;
+    const originZ = b.minZ - padM;
+    const worldW = b.maxX - b.minX + padM * 2;
+    const worldD = b.maxZ - b.minZ + padM * 2;
+    const pxPerMeter = RADAR_SCALE_PX_PER_M * this.radarDpr;
+
+    const offscreen = document.createElement('canvas');
+    offscreen.width = Math.max(1, Math.ceil(worldW * pxPerMeter));
+    offscreen.height = Math.max(1, Math.ceil(worldD * pxPerMeter));
+    const octx = offscreen.getContext('2d');
+    if (!octx) {
+      this.radarMapCanvas = null;
+      return;
+    }
+
+    octx.scale(pxPerMeter, pxPerMeter);
+    octx.translate(-originX, -originZ);
+
+    octx.fillStyle = 'rgba(30, 44, 62, 0.42)';
+    octx.fillRect(b.minX, b.minZ, b.maxX - b.minX, b.maxZ - b.minZ);
+
+    for (const box of map.boxes) {
+      if (box.id === 'ground' || box.max.y <= 0) continue;
+      const w = box.max.x - box.min.x;
+      const d = box.max.z - box.min.z;
+
+      if (box.min.y >= 3.5) {
+        octx.fillStyle = 'rgba(148, 163, 184, 0.1)';
+        octx.fillRect(box.min.x, box.min.z, w, d);
+        continue;
+      }
+
+      const isWalkableDeck =
+        box.max.y <= 2.45 &&
+        (box.material === 'concrete' ||
+          box.material === 'floor_tile' ||
+          box.material === 'site_floor' ||
+          box.material === 'terracotta') &&
+        (box.id.includes('platform') ||
+          box.id.includes('step') ||
+          box.id.includes('deck') ||
+          box.id.includes('ramp') ||
+          box.id.includes('pad'));
+
+      if (isWalkableDeck) {
+        octx.fillStyle =
+          box.material === 'site_floor'
+            ? 'rgba(239, 71, 111, 0.24)'
+            : 'rgba(84, 114, 146, 0.45)';
+        octx.fillRect(box.min.x, box.min.z, w, d);
+        octx.strokeStyle = 'rgba(148, 178, 210, 0.25)';
+        octx.lineWidth = 0.22;
+        octx.strokeRect(box.min.x, box.min.z, w, d);
+        continue;
+      }
+
+      if (box.material === 'accent_ct') {
+        octx.fillStyle = 'rgba(78, 168, 222, 0.72)';
+      } else if (box.material === 'accent_t') {
+        octx.fillStyle = 'rgba(244, 162, 97, 0.72)';
+      } else if (box.material === 'crate_wood') {
+        octx.fillStyle = 'rgba(176, 142, 98, 0.78)';
+      } else if (box.material === 'crate_metal') {
+        octx.fillStyle = 'rgba(126, 148, 172, 0.8)';
+      } else {
+        octx.fillStyle = 'rgba(196, 210, 226, 0.78)';
+      }
+
+      octx.fillRect(box.min.x, box.min.z, w, d);
+      octx.strokeStyle = 'rgba(8, 13, 20, 0.65)';
+      octx.lineWidth = 0.25;
+      octx.strokeRect(box.min.x, box.min.z, w, d);
+    }
+
+    // Subtle bomb site footprint tint baked into static map layer
+    if (map.bombSites) {
+      octx.fillStyle = 'rgba(244, 162, 97, 0.14)';
+      octx.strokeStyle = 'rgba(244, 162, 97, 0.45)';
+      octx.lineWidth = 0.28;
+      for (const site of map.bombSites) {
+        const sw = site.max.x - site.min.x;
+        const sd = site.max.z - site.min.z;
+        octx.fillRect(site.min.x, site.min.z, sw, sd);
+        octx.strokeRect(site.min.x, site.min.z, sw, sd);
+      }
+    }
+
+    this.radarMapCanvas = offscreen;
+    this.radarMapOriginX = originX;
+    this.radarMapOriginZ = originZ;
+    this.radarMapWorldW = worldW;
+    this.radarMapWorldD = worldD;
+  }
+
   private renderRadar(now: number): void {
     const ctx = this.radarCtx;
     if (!ctx) return;
@@ -2393,8 +2651,6 @@ export class HudView {
     const pz = this.lastLocalPos.z;
     const yaw = this.lastLocalYaw;
     const scale = RADAR_SCALE_PX_PER_M;
-
-    ctx.clearRect(0, 0, size, size);
 
     ctx.fillStyle = '#0c131d';
     ctx.fillRect(0, 0, size, size);
@@ -2410,76 +2666,30 @@ export class HudView {
     ctx.lineTo(size, cy);
     ctx.stroke();
 
-    if (this.currentMap) {
+    if (this.radarMapCanvas) {
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(yaw);
       ctx.scale(scale, scale);
       ctx.translate(-px, -pz);
 
-      const b = this.currentMap.bounds;
-      ctx.fillStyle = 'rgba(30, 44, 62, 0.42)';
-      ctx.fillRect(b.minX, b.minZ, b.maxX - b.minX, b.maxZ - b.minZ);
-
-      for (const box of this.currentMap.boxes) {
-        if (box.id === 'ground' || box.max.y <= 0) continue;
-        const w = box.max.x - box.min.x;
-        const d = box.max.z - box.min.z;
-
-        if (box.min.y >= 3.5) {
-          ctx.fillStyle = 'rgba(148, 163, 184, 0.1)';
-          ctx.fillRect(box.min.x, box.min.z, w, d);
-          continue;
-        }
-
-        const isWalkableDeck =
-          box.max.y <= 2.45 &&
-          (box.material === 'concrete' ||
-            box.material === 'floor_tile' ||
-            box.material === 'site_floor' ||
-            box.material === 'terracotta') &&
-          (box.id.includes('platform') ||
-            box.id.includes('step') ||
-            box.id.includes('deck') ||
-            box.id.includes('ramp') ||
-            box.id.includes('pad'));
-
-        if (isWalkableDeck) {
-          ctx.fillStyle =
-            box.material === 'site_floor'
-              ? 'rgba(239, 71, 111, 0.24)'
-              : 'rgba(84, 114, 146, 0.45)';
-          ctx.fillRect(box.min.x, box.min.z, w, d);
-          ctx.strokeStyle = 'rgba(148, 178, 210, 0.25)';
-          ctx.lineWidth = 0.22;
-          ctx.strokeRect(box.min.x, box.min.z, w, d);
-          continue;
-        }
-
-        if (box.material === 'accent_ct') {
-          ctx.fillStyle = 'rgba(78, 168, 222, 0.72)';
-        } else if (box.material === 'accent_t') {
-          ctx.fillStyle = 'rgba(244, 162, 97, 0.72)';
-        } else if (box.material === 'crate_wood') {
-          ctx.fillStyle = 'rgba(176, 142, 98, 0.78)';
-        } else if (box.material === 'crate_metal') {
-          ctx.fillStyle = 'rgba(126, 148, 172, 0.8)';
-        } else {
-          ctx.fillStyle = 'rgba(196, 210, 226, 0.78)';
-        }
-
-        ctx.fillRect(box.min.x, box.min.z, w, d);
-        ctx.strokeStyle = 'rgba(8, 13, 20, 0.65)';
-        ctx.lineWidth = 0.25;
-        ctx.strokeRect(box.min.x, box.min.z, w, d);
-      }
+      ctx.drawImage(
+        this.radarMapCanvas,
+        this.radarMapOriginX,
+        this.radarMapOriginZ,
+        this.radarMapWorldW,
+        this.radarMapWorldD,
+      );
 
       // Active smoke clouds on radar
-      for (const sm of this.lastSmokes) {
+      if (this.lastSmokes.length > 0) {
         ctx.fillStyle = 'rgba(190, 204, 218, 0.5)';
-        ctx.beginPath();
-        ctx.arc(sm.x, sm.z, sm.radius, 0, Math.PI * 2);
-        ctx.fill();
+        for (let i = 0; i < this.lastSmokes.length; i++) {
+          const sm = this.lastSmokes[i];
+          ctx.beginPath();
+          ctx.arc(sm.x, sm.z, sm.radius, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
 
       ctx.restore();
@@ -2488,6 +2698,7 @@ export class HudView {
     const cosY = Math.cos(yaw);
     const sinY = Math.sin(yaw);
     const maxRadius = size / 2 - 9;
+    const proj = this.radarProjOut;
     const projectPoint = (wx: number, wz: number): { rx: number; ry: number; clamped: boolean } => {
       const dx = wx - px;
       const dz = wz - pz;
@@ -2500,7 +2711,10 @@ export class HudView {
         oy = (oy / dist) * maxRadius;
         clamped = true;
       }
-      return { rx: cx + ox, ry: cy + oy, clamped };
+      proj.rx = cx + ox;
+      proj.ry = cy + oy;
+      proj.clamped = clamped;
+      return proj;
     };
 
     // Bomb site A / B markers on radar (defuse mode)
@@ -2519,17 +2733,16 @@ export class HudView {
       }
     }
 
-    // Local FOV wedge pointing UP (-PI/2)
-    const halfFovRad = ((this.lastLocalScoped ? 25 : 75) * Math.PI) / 360;
-    const fovGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 56);
-    fovGrad.addColorStop(0, 'rgba(78, 168, 222, 0.34)');
-    fovGrad.addColorStop(1, 'rgba(78, 168, 222, 0.0)');
-    ctx.fillStyle = fovGrad;
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.arc(cx, cy, 56, -Math.PI / 2 - halfFovRad, -Math.PI / 2 + halfFovRad);
-    ctx.closePath();
-    ctx.fill();
+    // Local FOV wedge pointing UP (-PI/2) using pre-cached radial gradient
+    if (this.radarFovGrad) {
+      const halfFovRad = ((this.lastLocalScoped ? 25 : 75) * Math.PI) / 360;
+      ctx.fillStyle = this.radarFovGrad;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, 56, -Math.PI / 2 - halfFovRad, -Math.PI / 2 + halfFovRad);
+      ctx.closePath();
+      ctx.fill();
+    }
 
     // Teammates (TDM & Defuse)
     if (

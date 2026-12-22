@@ -112,7 +112,10 @@ export class RoomManager {
     this.rooms.set(warehouseGunGame.id, warehouseGunGame);
   }
 
-  public addClient(send: (msg: ServerMessage) => void): ClientConnection {
+  public addClient(
+    send: (msg: ServerMessage) => void,
+    sendRaw?: (raw: string) => void,
+  ): ClientConnection {
     const seq = ++this.clientSeq;
     const id = `p_${seq}_${Math.random().toString(36).slice(2, 6)}`;
     const client: ClientConnection = {
@@ -121,6 +124,7 @@ export class RoomManager {
       pingMs: 0,
       roomId: null,
       send,
+      sendRaw,
     };
     this.clients.set(id, client);
     return client;
@@ -491,9 +495,15 @@ export class RoomManager {
   private broadcastRoomListToLobby(excludeClientId?: string): void {
     const rooms = this.getRoomSummaries();
     const msg: ServerMessage = { type: 'room_list', rooms };
+    let raw: string | null = null;
     for (const client of this.clients.values()) {
       if (client.roomId === null && client.id !== excludeClientId) {
-        client.send(msg);
+        if (client.sendRaw) {
+          if (raw === null) raw = JSON.stringify(msg);
+          client.sendRaw(raw);
+        } else {
+          client.send(msg);
+        }
       }
     }
   }

@@ -16,19 +16,22 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 /**
- * Caps WebGL pixel ratio at 1.5 on coarse-pointer / touch mobile devices and narrow
- * high-DPR viewports for steady landscape framerates, while preserving 2 on desktop.
+ * Detects mobile / coarse-pointer touch devices so DPR (<= 1.5) and shadow maps
+ * (PCFShadowMap 1024x1024) scale cleanly while desktop keeps native DPR <= 2.0 + 2048 PCFSoft.
  */
-function computeTargetPixelRatio(): number {
+function isMobileTouchDevice(): boolean {
   const dpr = window.devicePixelRatio || 1;
   const coarsePointer =
     typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
   const touchPoints = typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0;
   const minDim = Math.min(window.innerWidth || 0, window.innerHeight || 0);
   const isNarrowHighDpr = minDim > 0 && minDim <= 520 && dpr > 1.5;
-  const isMobileTouch =
-    coarsePointer || (touchPoints && minDim > 0 && minDim <= 900) || isNarrowHighDpr;
-  return Math.min(dpr, isMobileTouch ? 1.5 : 2);
+  return coarsePointer || (touchPoints && minDim > 0 && minDim <= 900) || isNarrowHighDpr;
+}
+
+function computeTargetPixelRatio(isMobile: boolean): number {
+  const dpr = window.devicePixelRatio || 1;
+  return Math.min(dpr, isMobile ? 1.5 : 2);
 }
 
 /**
@@ -46,14 +49,30 @@ export class SceneManager {
   private readonly effects: EffectsManager;
   private readonly playersGroup: THREE.Group;
   private readonly remotePlayers = new Map<string, RemotePlayerMesh>();
+  private readonly seenPlayerIds = new Set<string>();
+  private readonly isMobileDevice: boolean;
 
   private resizeObserver: ResizeObserver | null = null;
   private readonly onWindowResize: () => void;
   private readonly onOrientationChange: () => void;
   private orientationResizeTimer: ReturnType<typeof setTimeout> | null = null;
+  private warmupTimer: ReturnType<typeof setTimeout> | null = null;
 
   private builtMap: BuiltMap | null = null;
   private currentMap: MapDef | null = null;
+
+  // Tracked viewport dimensions to skip redundant no-op resize buffer reallocations
+  private lastWidth = 0;
+  private lastHeight = 0;
+  private lastPixelRatio = 0;
+
+  // Reusable scratch vectors to eliminate per-shot heap allocations
+  private readonly tmpRight = new THREE.Vector3();
+  private readonly tmpUp = new THREE.Vector3();
+  private readonly tmpForward = new THREE.Vector3();
+  private readonly tmpBarrelPos = new THREE.Vector3();
+  private readonly tmpShotOrigin: Vec3 = { x: 0, y: 0, z: 0 };
+  private readonly tmpInferredNormal: Vec3 = { x: 0, y: 0, z: 0 };
 
   // Camera state
   private currentEyeHeight = EYE_HEIGHT;
@@ -65,16 +84,20 @@ export class SceneManager {
 
   constructor(container: HTMLElement) {
     this.container = container;
+    this.isMobileDevice = isMobileTouchDevice();
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(computeTargetPixelRatio());
+    const initialPixelRatio = computeTargetPixelRatio(this.isMobileDevice);
+    this.renderer.setPixelRatio(initialPixelRatio);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.12;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = this.isMobileDevice
+      ? THREE.PCFShadowMap
+      : THREE.PCFSoftShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.autoClear = false;
 
@@ -104,6 +127,9 @@ export class SceneManager {
     this.playersGroup.name = 'remote_players';
     this.scene.add(this.playersGroup);
 
+    this.lastWidth = width;
+    this.lastHeight = height;
+    this.lastPixelRatio = initialPixelRatio;
     this.renderer.setSize(width, height, false);
 
     this.onWindowResize = () => this.resize();
@@ -139,7 +165,9 @@ export class SceneManager {
     this.effects.clearAll();
 
     const maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
-    const built = buildMap(map, maxAnisotropy);
+    const built = buildMap(map, maxAnisotropy, {
+      shadowMapSize: this.isMobileDevice ? 1024 : 2048,
+    });
     this.builtMap = built;
     this.currentMap = map;
 
@@ -148,6 +176,37 @@ export class SceneManager {
     this.scene.background = built.backgroundColor;
 
     this.viewmodel.syncMapLighting(map.sunColor, map.ambientColor);
+    this.scheduleWarmup();
+  }
+
+  /** Pre-build first-person weapon meshes (hidden) so weapon switches incur zero runtime hitch. */
+  preloadWeapons(weaponIds?: readonly WeaponId[]): void {
+    if (this.disposed) return;
+    this.viewmodel.preloadWeapons(weaponIds);
+  }
+
+  /** Optional direct camera position setter for smoke overdraw culling (updateLocalCamera already calls this). */
+  setCameraPosition(pos: Vec3): void {
+    if (this.disposed) return;
+    this.effects.setCameraPosition(pos.x, pos.y, pos.z);
+  }
+
+  /** Deferred non-blocking shader & weapon warmup after map load (never blocks first frame). */
+  private scheduleWarmup(): void {
+    if (this.warmupTimer !== null) {
+      clearTimeout(this.warmupTimer);
+    }
+    this.warmupTimer = setTimeout(() => {
+      this.warmupTimer = null;
+      if (this.disposed) return;
+      try {
+        this.viewmodel.preloadWeapons();
+        this.renderer.compile(this.scene, this.camera);
+        this.renderer.compile(this.viewmodel.scene, this.viewmodel.camera);
+      } catch {
+        // Ignore shader compile errors in restricted headless environments
+      }
+    }, 16);
   }
 
   /**
@@ -204,6 +263,11 @@ export class SceneManager {
     this.camera.rotation.y = yaw + shakeYaw;
     this.camera.rotation.x = clampPitch(pitch + shakePitch);
     this.camera.rotation.z = shakeRoll;
+    this.effects.setCameraPosition(
+      this.camera.position.x,
+      this.camera.position.y,
+      this.camera.position.z,
+    );
   }
 
   /** Update first-person weapon viewmodel state & animations (auto-hides when scoped or dead). */
@@ -234,20 +298,25 @@ export class SceneManager {
     this.viewmodel.triggerInspect();
   }
 
-  /** Sync interpolated remote players, creating/updating/removing articulated character meshes. */
+  /**
+   * Sync interpolated remote players, creating/updating/removing articulated character meshes.
+   * When `hiddenPlayerId` is provided (e.g. active first-person spectate target), that mesh is
+   * hidden via `visible = false` rather than disposed/rebuilt on spectate target switches.
+   */
   syncRemotePlayers(
     players: InterpolatedPlayerRenderState[],
     localTeam: Team,
     mode: GameMode,
     dt: number,
+    hiddenPlayerId?: string | null,
   ): void {
     if (this.disposed) return;
 
-    const seenIds = new Set<string>();
+    this.seenPlayerIds.clear();
     for (let i = 0; i < players.length; i++) {
       const p = players[i];
       if (p.team === 'spec') continue;
-      seenIds.add(p.id);
+      this.seenPlayerIds.add(p.id);
 
       let visual = this.remotePlayers.get(p.id);
       if (!visual) {
@@ -256,12 +325,18 @@ export class SceneManager {
         this.playersGroup.add(visual.root);
       }
 
+      if (hiddenPlayerId && p.id === hiddenPlayerId) {
+        visual.root.visible = false;
+        continue;
+      }
+
+      visual.root.visible = true;
       visual.update(p, localTeam, mode, dt);
     }
 
     // Remove disconnected or now-spectating players
     for (const [id, visual] of this.remotePlayers.entries()) {
-      if (!seenIds.has(id)) {
+      if (!this.seenPlayerIds.has(id)) {
         this.playersGroup.remove(visual.root);
         visual.dispose();
         this.remotePlayers.delete(id);
@@ -307,16 +382,19 @@ export class SceneManager {
       weaponId !== 'smoke' &&
       weaponId !== 'c4'
     ) {
-      // Offset tracer origin cleanly to bottom-right barrel position in world space
-      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
-      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
-      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
-      const barrelPos = this.camera.position
-        .clone()
-        .addScaledVector(right, 0.19)
-        .addScaledVector(up, -0.14)
-        .addScaledVector(forward, 0.55);
-      effectiveOrigin = { x: barrelPos.x, y: barrelPos.y, z: barrelPos.z };
+      // Offset tracer origin cleanly to bottom-right barrel position in world space (zero allocations)
+      this.tmpRight.set(1, 0, 0).applyQuaternion(this.camera.quaternion);
+      this.tmpUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion);
+      this.tmpForward.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+      this.tmpBarrelPos
+        .copy(this.camera.position)
+        .addScaledVector(this.tmpRight, 0.19)
+        .addScaledVector(this.tmpUp, -0.14)
+        .addScaledVector(this.tmpForward, 0.55);
+      this.tmpShotOrigin.x = this.tmpBarrelPos.x;
+      this.tmpShotOrigin.y = this.tmpBarrelPos.y;
+      this.tmpShotOrigin.z = this.tmpBarrelPos.z;
+      effectiveOrigin = this.tmpShotOrigin;
     }
 
     let resolvedNormal = hitNormal;
@@ -399,14 +477,27 @@ export class SceneManager {
     }
   }
 
-  /** Resize renderer, pixel ratio, and both cameras cleanly to container bounds. */
+  /** Resize renderer, pixel ratio, and both cameras cleanly when bounds or DPR actually change. */
   resize(): void {
     if (this.disposed) return;
     const width = Math.max(1, this.container.clientWidth || window.innerWidth);
     const height = Math.max(1, this.container.clientHeight || window.innerHeight);
-    const aspect = width / height;
+    const pixelRatio = computeTargetPixelRatio(isMobileTouchDevice());
 
-    this.renderer.setPixelRatio(computeTargetPixelRatio());
+    if (
+      width === this.lastWidth &&
+      height === this.lastHeight &&
+      pixelRatio === this.lastPixelRatio
+    ) {
+      return;
+    }
+
+    this.lastWidth = width;
+    this.lastHeight = height;
+    this.lastPixelRatio = pixelRatio;
+
+    const aspect = width / height;
+    this.renderer.setPixelRatio(pixelRatio);
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
     this.viewmodel.setAspect(aspect);
@@ -423,6 +514,10 @@ export class SceneManager {
     if (this.orientationResizeTimer !== null) {
       clearTimeout(this.orientationResizeTimer);
       this.orientationResizeTimer = null;
+    }
+    if (this.warmupTimer !== null) {
+      clearTimeout(this.warmupTimer);
+      this.warmupTimer = null;
     }
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -462,7 +557,10 @@ export class SceneManager {
     const dz = origin.z - point.z;
 
     let bestErr = tol;
-    let bestNormal: Vec3 | undefined;
+    let bestNx = 0;
+    let bestNy = 0;
+    let bestNz = 0;
+    let found = false;
 
     for (let i = 0; i < map.boxes.length; i++) {
       const b = map.boxes[i];
@@ -477,24 +575,60 @@ export class SceneManager {
         continue;
       }
 
-      const candidates: Array<{ err: number; n: Vec3; dot: number }> = [
-        { err: Math.abs(point.x - b.min.x), n: { x: -1, y: 0, z: 0 }, dot: -dx },
-        { err: Math.abs(point.x - b.max.x), n: { x: 1, y: 0, z: 0 }, dot: dx },
-        { err: Math.abs(point.y - b.min.y), n: { x: 0, y: -1, z: 0 }, dot: -dy },
-        { err: Math.abs(point.y - b.max.y), n: { x: 0, y: 1, z: 0 }, dot: dy },
-        { err: Math.abs(point.z - b.min.z), n: { x: 0, y: 0, z: -1 }, dot: -dz },
-        { err: Math.abs(point.z - b.max.z), n: { x: 0, y: 0, z: 1 }, dot: dz },
-      ];
-
-      for (let c = 0; c < candidates.length; c++) {
-        const cand = candidates[c];
-        if (cand.err < bestErr && cand.dot >= -0.01) {
-          bestErr = cand.err;
-          bestNormal = cand.n;
-        }
+      const eMinX = Math.abs(point.x - b.min.x);
+      if (eMinX < bestErr && -dx >= -0.01) {
+        bestErr = eMinX;
+        bestNx = -1;
+        bestNy = 0;
+        bestNz = 0;
+        found = true;
+      }
+      const eMaxX = Math.abs(point.x - b.max.x);
+      if (eMaxX < bestErr && dx >= -0.01) {
+        bestErr = eMaxX;
+        bestNx = 1;
+        bestNy = 0;
+        bestNz = 0;
+        found = true;
+      }
+      const eMinY = Math.abs(point.y - b.min.y);
+      if (eMinY < bestErr && -dy >= -0.01) {
+        bestErr = eMinY;
+        bestNx = 0;
+        bestNy = -1;
+        bestNz = 0;
+        found = true;
+      }
+      const eMaxY = Math.abs(point.y - b.max.y);
+      if (eMaxY < bestErr && dy >= -0.01) {
+        bestErr = eMaxY;
+        bestNx = 0;
+        bestNy = 1;
+        bestNz = 0;
+        found = true;
+      }
+      const eMinZ = Math.abs(point.z - b.min.z);
+      if (eMinZ < bestErr && -dz >= -0.01) {
+        bestErr = eMinZ;
+        bestNx = 0;
+        bestNy = 0;
+        bestNz = -1;
+        found = true;
+      }
+      const eMaxZ = Math.abs(point.z - b.max.z);
+      if (eMaxZ < bestErr && dz >= -0.01) {
+        bestErr = eMaxZ;
+        bestNx = 0;
+        bestNy = 0;
+        bestNz = 1;
+        found = true;
       }
     }
 
-    return bestNormal;
+    if (!found) return undefined;
+    this.tmpInferredNormal.x = bestNx;
+    this.tmpInferredNormal.y = bestNy;
+    this.tmpInferredNormal.z = bestNz;
+    return this.tmpInferredNormal;
   }
 }

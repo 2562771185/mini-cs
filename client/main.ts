@@ -4,6 +4,7 @@ import {
   WEAPONS,
   getEyePosition,
   getMap,
+  getRightHorizontal,
   getSprayStepDelta,
   isInBuyZone,
   isSlotAllowedByPreset,
@@ -15,14 +16,15 @@ import {
   type RoomDetail,
   type ServerMessage,
   type Vec3,
+  type WeaponId,
   type WeaponSlot,
 } from '../shared/index';
 import { AudioManager } from './audio';
 import { ControlsManager } from './controls';
 import { SceneManager, type ShotHitType } from './engine/sceneManager';
 import { GyroAimController } from './gyro';
-import { NetClient, lerpAngle } from './net';
-import { UIManager } from './ui/uiManager';
+import { NetClient, lerpAngle, type InterpolatedPlayerState } from './net';
+import { UIManager, type HudUpdateState } from './ui/uiManager';
 
 const FIXED_SIM_DT = 1 / 60;
 const MAX_SIM_STEPS_PER_FRAME = 4;
@@ -63,6 +65,9 @@ class MiniCSApp {
 
   private prevAlive = false;
   private wasReloading = false;
+  private reloadWeaponId: WeaponId | null = null;
+  private reloadEndMs = 0;
+  private reloadDurationMs = 0;
   private wasPlanting = false;
   private wasDefusing = false;
   private spawnProtectUntilMs = 0;
@@ -73,6 +78,29 @@ class MiniCSApp {
   private lastDryFireMs = 0;
   private lastLocalInspectMs = 0;
   private nextC4BeepMs = 0;
+
+  // Reusable per-frame scratch buffers to avoid hot-path allocations
+  private readonly scratchLocalPos: Vec3 = { x: 0, y: 0, z: 0 };
+  private readonly scratchCamPos: Vec3 = { x: 0, y: 0, z: 0 };
+  private readonly scratchListenerEye: Vec3 = { x: 0, y: 1.58, z: 0 };
+  private readonly scratchBombPos: Vec3 = { x: 0, y: 0, z: 0 };
+  private hudLocalPlayerBuf: PlayerSnapshot | null = null;
+  private readonly radarPlayersPool: PlayerSnapshot[] = [];
+  private readonly radarPlayersBuf: PlayerSnapshot[] = [];
+  private readonly remotePlayerLookup = new Map<string, InterpolatedPlayerState>();
+  private readonly hudUpdateStateBuf: HudUpdateState = {
+    match: null,
+    localPlayer: null,
+    players: this.radarPlayersBuf,
+    bomb: null,
+    smokes: [],
+    localPos: this.scratchCamPos,
+    localYaw: 0,
+    spread: 0,
+    spawnProtected: false,
+    pingMs: 0,
+    dt: 0,
+  };
 
   // Killcam state after local death
   private killcamUntilMs = 0;
@@ -625,6 +653,18 @@ class MiniCSApp {
     }
   }
 
+  private resetReloadClock(): void {
+    this.wasReloading = false;
+    this.reloadWeaponId = null;
+    this.reloadEndMs = 0;
+    this.reloadDurationMs = 0;
+  }
+
+  private preloadCommonWeapons(): void {
+    const loadout = this.ui.getLoadout();
+    this.scene.preloadWeapons([loadout.primary, loadout.secondary, 'knife']);
+  }
+
   private ensureMapLoaded(mapId: MapId, clearOnSwitch = false): void {
     if (this.loadedMapId === mapId && this.currentMap) return;
     if (clearOnSwitch && this.loadedMapId !== null) {
@@ -634,6 +674,7 @@ class MiniCSApp {
       this.controls.resetTouchInputs();
       this.ui.resetMatchUI();
       this.clearKillcam();
+      this.resetReloadClock();
       this.sprayShotIndex = 0;
       this.recoilBloom = 0;
       this.nextC4BeepMs = 0;
@@ -642,6 +683,7 @@ class MiniCSApp {
     this.currentMap = map;
     this.loadedMapId = mapId;
     this.scene.loadMap(map);
+    this.preloadCommonWeapons();
   }
 
   private enterRoom(room: RoomDetail, selfId: string): void {
@@ -650,7 +692,7 @@ class MiniCSApp {
     this.latestSnapshot = null;
     this.latestMatch = null;
     this.prevAlive = false;
-    this.wasReloading = false;
+    this.resetReloadClock();
     this.wasPlanting = false;
     this.wasDefusing = false;
     this.recoilBloom = 0;
@@ -663,6 +705,7 @@ class MiniCSApp {
     this.clearPendingFlashPop();
 
     this.ensureMapLoaded(room.mapId, false);
+    this.preloadCommonWeapons();
     this.scene.clearMatchEntities();
     this.net.predictor.clear();
     this.net.interpolator.clear();
@@ -697,11 +740,11 @@ class MiniCSApp {
   private exitRoomToLobby(): void {
     this.clearPendingFlashPop();
     this.clearKillcam();
+    this.resetReloadClock();
     this.currentRoom = null;
     this.latestSnapshot = null;
     this.latestMatch = null;
     this.prevAlive = false;
-    this.wasReloading = false;
     this.wasPlanting = false;
     this.wasDefusing = false;
     this.recoilBloom = 0;
@@ -710,6 +753,8 @@ class MiniCSApp {
     this.spawnProtectUntilMs = 0;
     this.nextC4BeepMs = 0;
     this.matchEndedShown = false;
+    this.radarPlayersBuf.length = 0;
+    this.remotePlayerLookup.clear();
 
     this.net.predictor.clear();
     this.net.interpolator.clear();
@@ -805,25 +850,66 @@ class MiniCSApp {
   private getLocalListenerEyePos(): Vec3 {
     const localSnap = this.getLocalSnapshot();
     if (this.net.predictor.isInitialized() && localSnap?.alive) {
-      const pos = this.net.predictor.getRenderPosition();
-      const crouched = this.net.predictor.getState().crouched;
-      return getEyePosition(pos, crouched);
+      const simAlpha = clamp(this.simAccumulator / FIXED_SIM_DT, 0, 1);
+      const pos = this.net.predictor.getInterpolatedPosition(simAlpha, this.scratchLocalPos);
+      const eye = getEyePosition(pos, this.net.predictor.getStateRef().crouched);
+      this.scratchListenerEye.x = eye.x;
+      this.scratchListenerEye.y = eye.y;
+      this.scratchListenerEye.z = eye.z;
+      return this.scratchListenerEye;
     }
     if (localSnap?.spectatingTargetId) {
       const target = this.latestSnapshot?.players.find(
         (p) => p.id === localSnap.spectatingTargetId,
       );
       if (target) {
-        return getEyePosition({ x: target.x, y: target.y, z: target.z }, target.crouched);
+        const eye = getEyePosition(target, target.crouched);
+        this.scratchListenerEye.x = eye.x;
+        this.scratchListenerEye.y = eye.y;
+        this.scratchListenerEye.z = eye.z;
+        return this.scratchListenerEye;
       }
     }
     if (localSnap) {
-      return getEyePosition(
-        { x: localSnap.x, y: localSnap.y, z: localSnap.z },
-        localSnap.crouched,
-      );
+      const eye = getEyePosition(localSnap, localSnap.crouched);
+      this.scratchListenerEye.x = eye.x;
+      this.scratchListenerEye.y = eye.y;
+      this.scratchListenerEye.z = eye.z;
+      return this.scratchListenerEye;
     }
-    return { x: 0, y: 1.58, z: 0 };
+    this.scratchListenerEye.x = 0;
+    this.scratchListenerEye.y = 1.58;
+    this.scratchListenerEye.z = 0;
+    return this.scratchListenerEye;
+  }
+
+  private getLocalListenerYaw(): number {
+    const localSnap = this.getLocalSnapshot();
+    if (localSnap && (!localSnap.alive || localSnap.team === 'spec')) {
+      if (this.killcamAttackerPos && performance.now() < this.killcamUntilMs) {
+        return this.killcamYaw;
+      }
+      if (localSnap.spectatingTargetId) {
+        const target = this.latestSnapshot?.players.find(
+          (p) => p.id === localSnap.spectatingTargetId,
+        );
+        if (target) return target.yaw;
+      }
+    }
+    return this.controls.getYaw();
+  }
+
+  /** Compute stereo pan in [-1, 1] (left negative, right positive) relative to listener yaw. */
+  private computeStereoPan(sourcePos: Vec3, listenerPos?: Vec3, listenerYaw?: number): number {
+    const pos = listenerPos ?? this.getLocalListenerEyePos();
+    const dx = sourcePos.x - pos.x;
+    const dz = sourcePos.z - pos.z;
+    const horizDist = Math.hypot(dx, dz);
+    if (horizDist < 0.25) return 0;
+    const yaw = listenerYaw ?? this.getLocalListenerYaw();
+    const right = getRightHorizontal(yaw);
+    const dot = (dx * right.x + dz * right.z) / horizDist;
+    return clamp(dot, -1, 1);
   }
 
   private handleSnapshot(msg: Extract<ServerMessage, { type: 'snapshot' }>): void {
@@ -894,10 +980,30 @@ class MiniCSApp {
       this.net.predictor.reconcile(localSnap, this.currentMap);
     }
 
-    // Reload rising edge sound
-    if (!this.wasReloading && localSnap.reloading) {
-      this.sprayShotIndex = 0;
-      this.audio.playReload(localSnap.weaponId);
+    // Local 60/120Hz smooth reload clock anchored on server rising edge with gentle >60ms drift correction
+    if (localSnap.reloading) {
+      const snapNowMs = performance.now();
+      const serverEndMs = snapNowMs + localSnap.reloadRemainingSec * 1000;
+      const isRisingOrWeaponChanged =
+        !this.wasReloading || this.reloadWeaponId !== localSnap.weaponId;
+      if (isRisingOrWeaponChanged) {
+        this.sprayShotIndex = 0;
+        this.reloadWeaponId = localSnap.weaponId;
+        this.reloadDurationMs = Math.max(0.2, WEAPONS[localSnap.weaponId].reloadTimeSec) * 1000;
+        this.reloadEndMs = serverEndMs;
+        if (!this.wasReloading) {
+          this.audio.playReload(localSnap.weaponId);
+        }
+      } else {
+        const driftMs = serverEndMs - this.reloadEndMs;
+        if (Math.abs(driftMs) > 60) {
+          this.reloadEndMs += driftMs * 0.3;
+        }
+      }
+    } else if (this.wasReloading || this.reloadEndMs !== 0) {
+      this.reloadWeaponId = null;
+      this.reloadEndMs = 0;
+      this.reloadDurationMs = 0;
     }
 
     // Keep controller slot, available scroll slots & scope aligned with server (ignoring stale pre-ack snapshots)
@@ -930,6 +1036,7 @@ class MiniCSApp {
     if (!this.currentRoom) return;
 
     const listenerPos = this.getLocalListenerEyePos();
+    const listenerYaw = this.getLocalListenerYaw();
     const localSnap = this.getLocalSnapshot();
 
     switch (event.kind) {
@@ -938,7 +1045,8 @@ class MiniCSApp {
         const isPrimaryPellet = (event.pelletIndex ?? 0) === 0;
         const dist = isLocal ? 0 : distance3D(listenerPos, event.origin);
         if (isPrimaryPellet) {
-          this.audio.playShot(event.weaponId, dist);
+          const pan = isLocal ? 0 : this.computeStereoPan(event.origin, listenerPos, listenerYaw);
+          this.audio.playShot(event.weaponId, dist, pan);
         }
 
         let hitType: ShotHitType = 'none';
@@ -1070,6 +1178,7 @@ class MiniCSApp {
           this.controls.setTouchCrouch(false);
           this.recoilBloom = 0;
           this.sprayShotIndex = 0;
+          this.resetReloadClock();
           this.clearKillcam();
           if (this.currentRoom.mode !== 'defuse') {
             this.spawnProtectUntilMs = performance.now() + SPAWN_PROTECTION_UI_MS;
@@ -1091,7 +1200,8 @@ class MiniCSApp {
 
       case 'grenade_bounce': {
         const dist = distance3D(listenerPos, event.point);
-        this.audio.playGrenadeBounce(dist);
+        const pan = this.computeStereoPan(event.point, listenerPos, listenerYaw);
+        this.audio.playGrenadeBounce(dist, pan);
         break;
       }
 
@@ -1102,8 +1212,9 @@ class MiniCSApp {
         }
         this.scene.spawnExplosion(event.point, event.grenadeKind);
         const dist = distance3D(listenerPos, event.point);
+        const pan = this.computeStereoPan(event.point, listenerPos, listenerYaw);
         if (event.grenadeKind === 'he') {
-          this.audio.playExplosion(dist);
+          this.audio.playExplosion(dist, pan);
           if (dist < 18) {
             this.scene.addScreenShake(clamp((1 - dist / 18) * 0.9, 0.08, 0.9));
           }
@@ -1112,7 +1223,7 @@ class MiniCSApp {
           this.clearPendingFlashPop();
           this.pendingFlashPopTimer = window.setTimeout(() => {
             this.pendingFlashPopTimer = null;
-            this.audio.playFlashbang(0, dist);
+            this.audio.playFlashbang(0, dist, pan);
           }, 24);
         }
         break;
@@ -1120,7 +1231,8 @@ class MiniCSApp {
 
       case 'smoke_deploy': {
         const dist = distance3D(listenerPos, event.point);
-        this.audio.playSmokeDeploy(dist);
+        const pan = this.computeStereoPan(event.point, listenerPos, listenerYaw);
+        this.audio.playSmokeDeploy(dist, pan);
         break;
       }
 
@@ -1128,7 +1240,7 @@ class MiniCSApp {
         if (event.victimId === this.selfId) {
           this.clearPendingFlashPop();
           this.ui.triggerFlash(event.intensity, event.durationSec);
-          this.audio.playFlashbang(event.intensity, 0);
+          this.audio.playFlashbang(event.intensity, 0, 0);
         }
         break;
       }
@@ -1159,7 +1271,8 @@ class MiniCSApp {
         this.nextC4BeepMs = 0;
         this.scene.spawnC4Explosion(event.point);
         const dist = distance3D(listenerPos, event.point);
-        this.audio.playC4Explode(dist);
+        const pan = this.computeStereoPan(event.point, listenerPos, listenerYaw);
+        this.audio.playC4Explode(dist, pan);
         this.scene.addScreenShake(clamp((1 - dist / 40) * 1.35, 0.25, 1.35));
         this.ui.showToast(`${event.site} 包点 C4 已引爆！`, 'error', 3200);
         break;
@@ -1190,6 +1303,7 @@ class MiniCSApp {
         this.sprayShotIndex = 0;
         this.recoilBloom = 0;
         this.nextC4BeepMs = 0;
+        this.resetReloadClock();
         this.clearKillcam();
         this.ui.closeBuyMenu();
         this.ui.closeRadioMenu();
@@ -1247,6 +1361,7 @@ class MiniCSApp {
         this.sprayShotIndex = 0;
         this.recoilBloom = 0;
         this.nextC4BeepMs = 0;
+        this.resetReloadClock();
         this.clearKillcam();
         this.ui.resetMatchUI();
         this.syncOverlayState();
@@ -1409,7 +1524,10 @@ class MiniCSApp {
     const smokes = this.net.getLatestSmokes();
     const bomb = this.net.getLatestBomb();
 
-    let camPos: Vec3 = { x: 0, y: 0, z: 0 };
+    const camPos = this.scratchCamPos;
+    camPos.x = 0;
+    camPos.y = 0;
+    camPos.z = 0;
     let camYaw = this.controls.getYaw();
     let camPitch = this.controls.getPitch();
     let crouched = false;
@@ -1422,8 +1540,12 @@ class MiniCSApp {
     const isAliveLocal = Boolean(localSnap?.alive && localSnap.team !== 'spec');
 
     if (isAliveLocal && this.net.predictor.isInitialized()) {
-      camPos = this.net.predictor.getRenderPosition();
-      const st = this.net.predictor.getState();
+      const simAlpha = clamp(this.simAccumulator / FIXED_SIM_DT, 0, 1);
+      const interpPos = this.net.predictor.getInterpolatedPosition(simAlpha, this.scratchLocalPos);
+      camPos.x = interpPos.x;
+      camPos.y = interpPos.y;
+      camPos.z = interpPos.z;
+      const st = this.net.predictor.getStateRef();
       crouched = st.crouched;
       onGround = st.onGround;
       horizSpeed = Math.hypot(st.vx, st.vz);
@@ -1434,7 +1556,9 @@ class MiniCSApp {
       nowMs < this.killcamUntilMs
     ) {
       // Brief killcam smoothly turns toward attacker position
-      camPos = { x: localSnap.x, y: localSnap.y, z: localSnap.z };
+      camPos.x = localSnap.x;
+      camPos.y = localSnap.y;
+      camPos.z = localSnap.z;
       crouched = true;
       const dx = this.killcamAttackerPos.x - camPos.x;
       const dz = this.killcamAttackerPos.z - camPos.z;
@@ -1448,31 +1572,61 @@ class MiniCSApp {
       camPitch = this.killcamPitch;
     } else if (localSnap && !isAliveLocal && localSnap.spectatingTargetId) {
       // Smooth first-person spectating camera following living target
-      const interpTarget = remotePlayers.find((p) => p.id === localSnap.spectatingTargetId);
-      const snapTarget = this.latestSnapshot?.players.find(
-        (p) => p.id === localSnap.spectatingTargetId,
-      );
-      const target = interpTarget ?? snapTarget ?? null;
+      let target: {
+        id: string;
+        x: number;
+        y: number;
+        z: number;
+        yaw: number;
+        pitch: number;
+        crouched: boolean;
+        alive: boolean;
+        scoped: boolean;
+        weaponId: WeaponId;
+      } | null = null;
+      for (let i = 0; i < remotePlayers.length; i++) {
+        if (remotePlayers[i].id === localSnap.spectatingTargetId) {
+          target = remotePlayers[i];
+          break;
+        }
+      }
+      if (!target && this.latestSnapshot) {
+        const snapPlayers = this.latestSnapshot.players;
+        for (let i = 0; i < snapPlayers.length; i++) {
+          if (snapPlayers[i].id === localSnap.spectatingTargetId) {
+            target = snapPlayers[i];
+            break;
+          }
+        }
+      }
       if (target) {
         activeSpectateTargetId = target.id;
-        camPos = { x: target.x, y: target.y, z: target.z };
+        camPos.x = target.x;
+        camPos.y = target.y;
+        camPos.z = target.z;
         camYaw = target.yaw;
         camPitch = target.pitch;
         crouched = target.crouched;
         cameraScoped = Boolean(target.alive && target.scoped);
         cameraScopeFov = WEAPONS[target.weaponId]?.scopeFov ?? 25;
       } else {
-        camPos = { x: 0, y: 7.5, z: 12 };
+        camPos.x = 0;
+        camPos.y = 7.5;
+        camPos.z = 12;
         camYaw = 0;
         camPitch = -0.45;
       }
     } else if (localSnap && localSnap.team === 'spec') {
       // Overview camera when spectating with no active living players
-      camPos = { x: 0, y: 7.5, z: 12 };
+      camPos.x = 0;
+      camPos.y = 7.5;
+      camPos.z = 12;
       camYaw = 0;
       camPitch = -0.45;
     } else if (localSnap) {
-      camPos = { x: localSnap.x, y: localSnap.y, z: localSnap.z };
+      camPos.x = localSnap.x;
+      camPos.y = localSnap.y;
+      camPos.z = localSnap.z;
       camYaw = localSnap.yaw;
       camPitch = localSnap.pitch;
       crouched = localSnap.crouched;
@@ -1484,7 +1638,7 @@ class MiniCSApp {
       this.footstepDistAccum += horizSpeed * dt;
       if (this.footstepDistAccum >= FOOTSTEP_DISTANCE_M) {
         this.footstepDistAccum -= FOOTSTEP_DISTANCE_M;
-        this.audio.playFootstep();
+        this.audio.playFootstep(0, 0);
       }
     } else if (!onGround || horizSpeed < 1.0) {
       this.footstepDistAccum = Math.min(this.footstepDistAccum, FOOTSTEP_DISTANCE_M * 0.65);
@@ -1497,8 +1651,12 @@ class MiniCSApp {
       if (nowMs >= this.nextC4BeepMs) {
         this.nextC4BeepMs = nowMs + beepIntervalMs;
         const listenerEye = getEyePosition(camPos, crouched);
-        const dist = distance3D(listenerEye, { x: bomb.x, y: bomb.y, z: bomb.z });
-        this.audio.playC4Beep(dist, urgency);
+        this.scratchBombPos.x = bomb.x;
+        this.scratchBombPos.y = bomb.y;
+        this.scratchBombPos.z = bomb.z;
+        const dist = distance3D(listenerEye, this.scratchBombPos);
+        const pan = this.computeStereoPan(this.scratchBombPos, listenerEye, camYaw);
+        this.audio.playC4Beep(dist, urgency, pan);
       }
     } else {
       this.nextC4BeepMs = 0;
@@ -1531,13 +1689,23 @@ class MiniCSApp {
       spread *= weaponDef.scopeSpreadMult;
     }
 
-    // Reload progress [0..1]
-    const reloadDuration = weaponDef.reloadTimeSec > 0 ? weaponDef.reloadTimeSec : 1;
-    const reloadProgress = localSnap?.reloading
-      ? clamp(1 - localSnap.reloadRemainingSec / reloadDuration, 0, 1)
-      : 0;
+    // Smooth 60/120Hz local reload progress & remaining timer
+    let localReloadRemainingSec = 0;
+    let reloadProgress = 0;
+    if (localSnap?.reloading) {
+      const durMs =
+        this.reloadDurationMs > 0
+          ? this.reloadDurationMs
+          : Math.max(0.2, weaponDef.reloadTimeSec) * 1000;
+      const remMs =
+        this.reloadEndMs > 0
+          ? Math.max(0, this.reloadEndMs - nowMs)
+          : localSnap.reloadRemainingSec * 1000;
+      localReloadRemainingSec = remMs / 1000;
+      reloadProgress = clamp(1 - remMs / durMs, 0, 1);
+    }
 
-    // Update 3D camera, viewmodel, remote players (hide first-person spectated head), grenades, smokes, bomb & render
+    // Update 3D camera, viewmodel, remote players (hide spectated target without rebuild), grenades, smokes, bomb & render
     this.scene.updateLocalCamera(
       camPos,
       camYaw,
@@ -1560,38 +1728,78 @@ class MiniCSApp {
       dt,
     );
 
-    const visibleRemotePlayers = activeSpectateTargetId
-      ? remotePlayers.filter((p) => p.id !== activeSpectateTargetId)
-      : remotePlayers;
-
     this.scene.syncRemotePlayers(
-      visibleRemotePlayers,
+      remotePlayers,
       localSnap?.team ?? 'ffa',
       this.currentRoom.mode,
       dt,
+      activeSpectateTargetId,
     );
     this.scene.syncGrenades(grenades);
     this.scene.syncSmokes(smokes);
     this.scene.syncBomb(bomb);
     this.scene.render(dt);
 
-    // Update HUD & live scoreboard (keep HUD scope synced with local camera/viewmodel without lag)
+    // Update HUD & live scoreboard with zero-allocation buffers and smoothly interpolated radar teammates
     const spawnProtected = Boolean(isAliveLocal && nowMs < this.spawnProtectUntilMs);
-    const hudLocalPlayer = localSnap ? { ...localSnap, scoped: isScoped } : null;
-    this.ui.updateHud({
-      match: this.latestMatch,
-      localPlayer: hudLocalPlayer,
-      players: this.latestSnapshot?.players ?? [],
-      bomb,
-      smokes,
-      localPos: camPos,
-      localYaw: camYaw,
-      spread,
-      loadout: this.ui.getLoadout(),
-      spawnProtected,
-      pingMs: this.net.getRttMs(),
-      dt,
-    });
+    let hudLocalPlayer: PlayerSnapshot | null = null;
+    if (localSnap) {
+      if (!this.hudLocalPlayerBuf) {
+        this.hudLocalPlayerBuf = { ...localSnap };
+      } else {
+        Object.assign(this.hudLocalPlayerBuf, localSnap);
+      }
+      this.hudLocalPlayerBuf.scoped = isScoped;
+      this.hudLocalPlayerBuf.reloadRemainingSec = localReloadRemainingSec;
+      hudLocalPlayer = this.hudLocalPlayerBuf;
+    }
+
+    this.remotePlayerLookup.clear();
+    for (let i = 0; i < remotePlayers.length; i++) {
+      this.remotePlayerLookup.set(remotePlayers[i].id, remotePlayers[i]);
+    }
+    this.radarPlayersBuf.length = 0;
+    const snapPlayers = this.latestSnapshot?.players;
+    if (snapPlayers) {
+      for (let i = 0; i < snapPlayers.length; i++) {
+        const src = snapPlayers[i];
+        let dst = this.radarPlayersPool[i];
+        if (!dst) {
+          dst = { ...src };
+          this.radarPlayersPool[i] = dst;
+        } else {
+          Object.assign(dst, src);
+        }
+        if (src.id === this.selfId) {
+          dst.x = camPos.x;
+          dst.y = camPos.y;
+          dst.z = camPos.z;
+          dst.yaw = camYaw;
+        } else {
+          const interp = this.remotePlayerLookup.get(src.id);
+          if (interp) {
+            dst.x = interp.x;
+            dst.y = interp.y;
+            dst.z = interp.z;
+            dst.yaw = interp.yaw;
+          }
+        }
+        this.radarPlayersBuf.push(dst);
+      }
+    }
+
+    this.hudUpdateStateBuf.match = this.latestMatch;
+    this.hudUpdateStateBuf.localPlayer = hudLocalPlayer;
+    this.hudUpdateStateBuf.players = this.radarPlayersBuf;
+    this.hudUpdateStateBuf.bomb = bomb;
+    this.hudUpdateStateBuf.smokes = smokes;
+    this.hudUpdateStateBuf.localPos = camPos;
+    this.hudUpdateStateBuf.localYaw = camYaw;
+    this.hudUpdateStateBuf.spread = spread;
+    this.hudUpdateStateBuf.spawnProtected = spawnProtected;
+    this.hudUpdateStateBuf.pingMs = this.net.getRttMs();
+    this.hudUpdateStateBuf.dt = dt;
+    this.ui.updateHud(this.hudUpdateStateBuf);
   }
 
   dispose(): void {

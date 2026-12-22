@@ -378,13 +378,15 @@ export class UIManager {
   }
 
   public updateHud(state: HudUpdateState): void {
-    if (state.loadout) {
-      this.loadout = { ...state.loadout };
+    if (
+      state.loadout &&
+      (state.loadout.primary !== this.loadout.primary ||
+        state.loadout.secondary !== this.loadout.secondary)
+    ) {
+      this.loadout.primary = state.loadout.primary;
+      this.loadout.secondary = state.loadout.secondary;
     }
-    this.hud.update({
-      ...state,
-      loadout: state.loadout ?? this.loadout,
-    });
+    this.hud.update(state);
     this.scoreboard.updateLiveState(
       state.match,
       state.players,

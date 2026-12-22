@@ -37,6 +37,129 @@ const BUFFER_RETENTION_MS = 1200;
 const SNAP_CORRECTION_THRESHOLD = 2.5;
 const REMOTE_TELEPORT_THRESHOLD = 6.0;
 const PING_INTERVAL_MS = 2000;
+const CLOCK_SAMPLE_WINDOW = 8;
+const CLOCK_MAX_SLEW_RATE = 0.05;
+const CLOCK_FORWARD_JUMP_THRESHOLD_MS = 1500;
+
+function copyPhysicsState(src: PlayerPhysicsState, dst: PlayerPhysicsState): void {
+  dst.x = src.x;
+  dst.y = src.y;
+  dst.z = src.z;
+  dst.vx = src.vx;
+  dst.vy = src.vy;
+  dst.vz = src.vz;
+  dst.yaw = src.yaw;
+  dst.pitch = src.pitch;
+  dst.onGround = src.onGround;
+  dst.crouched = src.crouched;
+}
+
+interface ClockOffsetSample {
+  rttMs: number;
+  offsetMs: number;
+}
+
+/**
+ * Pong-only monotonic server clock estimator:
+ * - Tracks a sliding window of recent `pong` samples and selects the minimum-RTT
+ *   sample to minimize asymmetric queueing delay.
+ * - Slews the rendered server timestamp smoothly within +/-5% of elapsed local time
+ *   toward the target offset and guarantees strictly monotonic forward progress.
+ */
+export class MonotonicServerClock {
+  private readonly samples: ClockOffsetSample[] = [];
+  private initialized = false;
+  private targetOffsetMs = 0;
+  private lastLocalMs = 0;
+  private lastRenderServerMs = 0;
+
+  reset(): void {
+    this.samples.length = 0;
+    this.initialized = false;
+    this.targetOffsetMs = 0;
+    this.lastLocalMs = 0;
+    this.lastRenderServerMs = 0;
+  }
+
+  isSynced(): boolean {
+    return this.initialized;
+  }
+
+  getTargetOffsetMs(): number {
+    return this.targetOffsetMs;
+  }
+
+  /** Seed initial clock estimate from `welcome` before the first `pong` arrives. */
+  seed(serverTimeMs: number, localNowMs: number): void {
+    if (this.initialized) return;
+    this.targetOffsetMs = serverTimeMs - localNowMs;
+    this.lastLocalMs = localNowMs;
+    this.lastRenderServerMs = serverTimeMs;
+    this.initialized = true;
+  }
+
+  /** Record a `pong` RTT sample and update target offset using the min-RTT window filter. */
+  onPong(serverTimeMs: number, clientSendMs: number, localReceiveMs: number): number {
+    const rttMs = Math.max(0, localReceiveMs - clientSendMs);
+    const offsetMs = serverTimeMs + rttMs * 0.5 - localReceiveMs;
+
+    this.samples.push({ rttMs, offsetMs });
+    if (this.samples.length > CLOCK_SAMPLE_WINDOW) {
+      this.samples.shift();
+    }
+
+    let best = this.samples[0];
+    for (let i = 1; i < this.samples.length; i++) {
+      if (this.samples[i].rttMs < best.rttMs) {
+        best = this.samples[i];
+      }
+    }
+    this.targetOffsetMs = best.offsetMs;
+
+    if (!this.initialized) {
+      this.lastLocalMs = localReceiveMs;
+      this.lastRenderServerMs = localReceiveMs + this.targetOffsetMs;
+      this.initialized = true;
+    }
+
+    return rttMs;
+  }
+
+  /**
+   * Sample the monotonically advancing estimated server time at `localNowMs`.
+   * Returns `null` before the clock has been seeded or synced by `pong`.
+   */
+  sample(localNowMs: number): number | null {
+    if (!this.initialized) return null;
+
+    const dtMs = Math.max(0, localNowMs - this.lastLocalMs);
+    if (localNowMs > this.lastLocalMs) {
+      this.lastLocalMs = localNowMs;
+    }
+    if (dtMs === 0) {
+      return this.lastRenderServerMs;
+    }
+
+    const targetServerMs = localNowMs + this.targetOffsetMs;
+    const nominalNext = this.lastRenderServerMs + dtMs;
+    const errMs = targetServerMs - nominalNext;
+
+    let nextMs: number;
+    if (errMs > CLOCK_FORWARD_JUMP_THRESHOLD_MS) {
+      // Recover immediately after long background tab suspension (forward only)
+      nextMs = targetServerMs;
+    } else {
+      const maxSlew = dtMs * CLOCK_MAX_SLEW_RATE;
+      const adjustment = Math.max(-maxSlew, Math.min(maxSlew, errMs));
+      nextMs = nominalNext + adjustment;
+    }
+
+    if (nextMs > this.lastRenderServerMs) {
+      this.lastRenderServerMs = nextMs;
+    }
+    return this.lastRenderServerMs;
+  }
+}
 
 export interface PendingInput {
   packet: InputPacket;
@@ -127,6 +250,18 @@ export class LocalPredictor {
     onGround: true,
     crouched: false,
   };
+  private prevState: PlayerPhysicsState = {
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    yaw: 0,
+    pitch: 0,
+    onGround: true,
+    crouched: false,
+  };
   private pendingInputs: PendingInput[] = [];
   private renderError: Vec3 = { x: 0, y: 0, z: 0 };
   private initialized = false;
@@ -145,15 +280,20 @@ export class LocalPredictor {
       onGround: snapshot.onGround,
       crouched: snapshot.crouched,
     };
+    copyPhysicsState(this.state, this.prevState);
     this.pendingInputs = [];
-    this.renderError = { x: 0, y: 0, z: 0 };
+    this.renderError.x = 0;
+    this.renderError.y = 0;
+    this.renderError.z = 0;
     this.initialized = true;
     this.lastAlive = snapshot.alive;
   }
 
   clear(): void {
     this.pendingInputs = [];
-    this.renderError = { x: 0, y: 0, z: 0 };
+    this.renderError.x = 0;
+    this.renderError.y = 0;
+    this.renderError.z = 0;
     this.initialized = false;
     this.lastAlive = false;
   }
@@ -166,17 +306,46 @@ export class LocalPredictor {
     return { ...this.state };
   }
 
+  /** Zero-allocation readonly view of the latest predicted state. */
+  getStateRef(): Readonly<PlayerPhysicsState> {
+    return this.state;
+  }
+
   getPendingCount(): number {
     return this.pendingInputs.length;
   }
 
   /** Smoothed visual position (predicted state + decaying reconciliation offset). */
-  getRenderPosition(): Vec3 {
-    return {
-      x: this.state.x + this.renderError.x,
-      y: this.state.y + this.renderError.y,
-      z: this.state.z + this.renderError.z,
-    };
+  getRenderPosition(out?: Vec3): Vec3 {
+    const x = this.state.x + this.renderError.x;
+    const y = this.state.y + this.renderError.y;
+    const z = this.state.z + this.renderError.z;
+    if (out) {
+      out.x = x;
+      out.y = y;
+      out.z = z;
+      return out;
+    }
+    return { x, y, z };
+  }
+
+  /**
+   * Fixed-timestep interpolated render position:
+   * `lerp(prevState, state, clamp(alpha, 0, 1)) + renderError`.
+   * Optionally writes into `out` to avoid per-frame allocations.
+   */
+  getInterpolatedPosition(alpha: number, out?: Vec3): Vec3 {
+    const t = alpha <= 0 ? 0 : alpha >= 1 ? 1 : alpha;
+    const x = this.prevState.x + (this.state.x - this.prevState.x) * t + this.renderError.x;
+    const y = this.prevState.y + (this.state.y - this.prevState.y) * t + this.renderError.y;
+    const z = this.prevState.z + (this.state.z - this.prevState.z) * t + this.renderError.z;
+    if (out) {
+      out.x = x;
+      out.y = y;
+      out.z = z;
+      return out;
+    }
+    return { x, y, z };
   }
 
   getRenderErrorMagnitude(): number {
@@ -202,6 +371,7 @@ export class LocalPredictor {
     const dt = clampDt(packet.dt);
     const normalizedPacket: InputPacket = { ...packet, dt };
 
+    copyPhysicsState(this.state, this.prevState);
     this.state = stepPlayerPhysics(
       this.state,
       {
@@ -231,7 +401,8 @@ export class LocalPredictor {
    * 1. Drop acknowledged inputs (seq <= lastProcessedInputSeq).
    * 2. Rewind to authoritative server state.
    * 3. Replay all unacknowledged inputs through `stepPlayerPhysics`.
-   * 4. Smooth tiny discrepancies via `renderError` (or snap on large teleports/respawns).
+   * 4. Smooth tiny discrepancies via `renderError` and shift `prevState` by `(replayed - oldState)`
+   *    so sub-tick interpolation remains continuous (or snap cleanly on teleports/respawns).
    */
   reconcile(serverSnap: PlayerSnapshot, map: MapDef): ReconcileResult {
     if (!this.initialized || !serverSnap.alive || !this.lastAlive) {
@@ -239,7 +410,12 @@ export class LocalPredictor {
       return { state: this.getState(), correctionDist: 0, replayedCount: 0 };
     }
 
-    const prevVisual = this.getRenderPosition();
+    const oldStateX = this.state.x;
+    const oldStateY = this.state.y;
+    const oldStateZ = this.state.z;
+    const prevVisualX = oldStateX + this.renderError.x;
+    const prevVisualY = oldStateY + this.renderError.y;
+    const prevVisualZ = oldStateZ + this.renderError.z;
     const localYaw = this.state.yaw;
     const localPitch = this.state.pitch;
 
@@ -292,18 +468,31 @@ export class LocalPredictor {
     replayed.yaw = localYaw;
     replayed.pitch = localPitch;
 
-    const dx = prevVisual.x - replayed.x;
-    const dy = prevVisual.y - replayed.y;
-    const dz = prevVisual.z - replayed.z;
+    const dx = prevVisualX - replayed.x;
+    const dy = prevVisualY - replayed.y;
+    const dz = prevVisualZ - replayed.z;
     const correctionDist = Math.hypot(dx, dy, dz);
 
     if (correctionDist >= SNAP_CORRECTION_THRESHOLD) {
-      // Respawn / teleport: snap cleanly
-      this.renderError = { x: 0, y: 0, z: 0 };
-    } else if (correctionDist > 0.002) {
-      this.renderError = { x: dx, y: dy, z: dz };
+      // Respawn / teleport: snap both state and prevState cleanly
+      this.renderError.x = 0;
+      this.renderError.y = 0;
+      this.renderError.z = 0;
+      copyPhysicsState(replayed, this.prevState);
     } else {
-      this.renderError = { x: 0, y: 0, z: 0 };
+      if (correctionDist > 0.002) {
+        this.renderError.x = dx;
+        this.renderError.y = dy;
+        this.renderError.z = dz;
+      } else {
+        this.renderError.x = 0;
+        this.renderError.y = 0;
+        this.renderError.z = 0;
+      }
+      // Shift prevState by the same correction delta to preserve sub-tick stride continuity
+      this.prevState.x += replayed.x - oldStateX;
+      this.prevState.y += replayed.y - oldStateY;
+      this.prevState.z += replayed.z - oldStateZ;
     }
 
     this.state = replayed;
@@ -329,6 +518,27 @@ interface BufferedWorldSnapshot {
 export class SnapshotInterpolator {
   private buffer: BufferedWorldSnapshot[] = [];
   private interpDelayMs: number;
+  private readonly playerPool: InterpolatedPlayerState[] = [];
+  private readonly playerResult: InterpolatedPlayerState[] = [];
+  private readonly grenadePool: InterpolatedGrenadeState[] = [];
+  private readonly grenadeResult: InterpolatedGrenadeState[] = [];
+  private readonly bracketScratch: {
+    kind: 'interpolate' | 'single';
+    prev: BufferedWorldSnapshot | null;
+    next: BufferedWorldSnapshot | null;
+    snap: BufferedWorldSnapshot | null;
+    alpha: number;
+    spanSec: number;
+    extrapSec: number;
+  } = {
+    kind: 'single',
+    prev: null,
+    next: null,
+    snap: null,
+    alpha: 0,
+    spanSec: 0,
+    extrapSec: 0,
+  };
 
   constructor(interpDelayMs = DEFAULT_INTERP_DELAY_MS) {
     this.interpDelayMs = interpDelayMs;
@@ -343,7 +553,9 @@ export class SnapshotInterpolator {
   }
 
   clear(): void {
-    this.buffer = [];
+    this.buffer.length = 0;
+    this.playerResult.length = 0;
+    this.grenadeResult.length = 0;
   }
 
   pushSnapshot(
@@ -384,18 +596,21 @@ export class SnapshotInterpolator {
 
   /** Sample interpolated remote player states at `renderTimeMs` (already offset by interp delay). */
   samplePlayersAt(renderTimeMs: number, excludeId?: string): InterpolatedPlayerState[] {
-    if (this.buffer.length === 0) return [];
+    this.playerResult.length = 0;
+    if (this.buffer.length === 0) return this.playerResult;
 
     const pair = this.findBracketingPair(renderTimeMs);
-    const result: InterpolatedPlayerState[] = [];
+    let poolIdx = 0;
 
-    if (pair.kind === 'interpolate') {
+    if (pair.kind === 'interpolate' && pair.prev && pair.next) {
       const { prev, next, alpha, spanSec } = pair;
       for (const [id, pNext] of next.players) {
         if (id === excludeId) continue;
         const pPrev = prev.players.get(id);
+        const out = this.acquirePlayerSlot(poolIdx++);
         if (!pPrev) {
-          result.push(this.snapshotToInterpolatedPlayer(pNext, 0));
+          this.writeInterpolatedPlayer(out, pNext, 0);
+          this.playerResult.push(out);
           continue;
         }
 
@@ -403,7 +618,8 @@ export class SnapshotInterpolator {
         const respawned = !pPrev.alive && pNext.alive;
 
         if (respawned || jumpDist >= REMOTE_TELEPORT_THRESHOLD) {
-          result.push(this.snapshotToInterpolatedPlayer(pNext, 0));
+          this.writeInterpolatedPlayer(out, pNext, 0);
+          this.playerResult.push(out);
           continue;
         }
 
@@ -418,89 +634,110 @@ export class SnapshotInterpolator {
         const velHorizSpeed = Math.hypot(vx, vz);
         const speed = pNext.alive ? Math.max(estimatedHorizSpeed, velHorizSpeed) : 0;
 
-        result.push({
-          id: pNext.id,
-          name: pNext.name,
-          team: pNext.team,
-          x,
-          y,
-          z,
-          vx,
-          vy,
-          vz,
-          speed,
-          yaw: lerpAngle(pPrev.yaw, pNext.yaw, alpha),
-          pitch: clampPitch(lerp(pPrev.pitch, pNext.pitch, alpha)),
-          onGround: alpha < 0.5 ? pPrev.onGround : pNext.onGround,
-          crouched: alpha < 0.5 ? pPrev.crouched : pNext.crouched,
-          hp: pNext.hp,
-          armor: pNext.armor,
-          hasHelmet: pNext.hasHelmet,
-          alive: pNext.alive,
-          weaponId: pNext.weaponId,
-          scoped: pNext.scoped,
-          reloading: pNext.reloading,
-          hasPrimary: pNext.hasPrimary,
-          hasC4: pNext.hasC4,
-          kills: pNext.kills,
-          deaths: pNext.deaths,
-        });
+        out.id = pNext.id;
+        out.name = pNext.name;
+        out.team = pNext.team;
+        out.x = x;
+        out.y = y;
+        out.z = z;
+        out.vx = vx;
+        out.vy = vy;
+        out.vz = vz;
+        out.speed = speed;
+        out.yaw = lerpAngle(pPrev.yaw, pNext.yaw, alpha);
+        out.pitch = clampPitch(lerp(pPrev.pitch, pNext.pitch, alpha));
+        out.onGround = alpha < 0.5 ? pPrev.onGround : pNext.onGround;
+        out.crouched = alpha < 0.5 ? pPrev.crouched : pNext.crouched;
+        out.hp = pNext.hp;
+        out.armor = pNext.armor;
+        out.hasHelmet = pNext.hasHelmet;
+        out.alive = pNext.alive;
+        out.weaponId = pNext.weaponId;
+        out.scoped = pNext.scoped;
+        out.reloading = pNext.reloading;
+        out.hasPrimary = pNext.hasPrimary;
+        out.hasC4 = pNext.hasC4;
+        out.kills = pNext.kills;
+        out.deaths = pNext.deaths;
+        this.playerResult.push(out);
       }
-      return result;
+      return this.playerResult;
     }
 
     // Clamp or bounded extrapolation
-    const { snap, extrapSec } = pair;
+    const snap = pair.snap;
+    if (!snap) return this.playerResult;
+    const extrapSec = pair.extrapSec;
     for (const [id, p] of snap.players) {
       if (id === excludeId) continue;
-      result.push(this.snapshotToInterpolatedPlayer(p, p.alive ? extrapSec : 0));
+      const out = this.acquirePlayerSlot(poolIdx++);
+      this.writeInterpolatedPlayer(out, p, p.alive ? extrapSec : 0);
+      this.playerResult.push(out);
     }
-    return result;
+    return this.playerResult;
   }
 
   /** Sample interpolated grenade positions at `renderTimeMs` (already offset by interp delay). */
   sampleGrenadesAt(renderTimeMs: number): InterpolatedGrenadeState[] {
-    if (this.buffer.length === 0) return [];
+    this.grenadeResult.length = 0;
+    if (this.buffer.length === 0) return this.grenadeResult;
 
     const pair = this.findBracketingPair(renderTimeMs);
-    const result: InterpolatedGrenadeState[] = [];
+    let poolIdx = 0;
 
-    if (pair.kind === 'interpolate') {
+    if (pair.kind === 'interpolate' && pair.prev && pair.next) {
       const { prev, next, alpha } = pair;
       for (const [id, gNext] of next.grenades) {
+        const out = this.acquireGrenadeSlot(poolIdx++);
         const gPrev = prev.grenades.get(id);
+        out.id = gNext.id;
+        out.ownerId = gNext.ownerId;
+        out.team = gNext.team;
+        out.kind = gNext.kind;
         if (!gPrev) {
-          result.push({ ...gNext });
-          continue;
+          out.x = gNext.x;
+          out.y = gNext.y;
+          out.z = gNext.z;
+          out.vx = gNext.vx;
+          out.vy = gNext.vy;
+          out.vz = gNext.vz;
+          out.fuseRemainingSec = gNext.fuseRemainingSec;
+        } else {
+          out.x = lerp(gPrev.x, gNext.x, alpha);
+          out.y = lerp(gPrev.y, gNext.y, alpha);
+          out.z = lerp(gPrev.z, gNext.z, alpha);
+          out.vx = lerp(gPrev.vx, gNext.vx, alpha);
+          out.vy = lerp(gPrev.vy, gNext.vy, alpha);
+          out.vz = lerp(gPrev.vz, gNext.vz, alpha);
+          out.fuseRemainingSec = Math.max(
+            0,
+            lerp(gPrev.fuseRemainingSec, gNext.fuseRemainingSec, alpha),
+          );
         }
-        result.push({
-          id: gNext.id,
-          ownerId: gNext.ownerId,
-          team: gNext.team,
-          kind: gNext.kind,
-          x: lerp(gPrev.x, gNext.x, alpha),
-          y: lerp(gPrev.y, gNext.y, alpha),
-          z: lerp(gPrev.z, gNext.z, alpha),
-          vx: lerp(gPrev.vx, gNext.vx, alpha),
-          vy: lerp(gPrev.vy, gNext.vy, alpha),
-          vz: lerp(gPrev.vz, gNext.vz, alpha),
-          fuseRemainingSec: Math.max(0, lerp(gPrev.fuseRemainingSec, gNext.fuseRemainingSec, alpha)),
-        });
+        this.grenadeResult.push(out);
       }
-      return result;
+      return this.grenadeResult;
     }
 
-    const { snap, extrapSec } = pair;
+    const snap = pair.snap;
+    if (!snap) return this.grenadeResult;
+    const extrapSec = pair.extrapSec;
     for (const g of snap.grenades.values()) {
-      result.push({
-        ...g,
-        x: g.x + g.vx * extrapSec,
-        y: Math.max(0.12, g.y + g.vy * extrapSec),
-        z: g.z + g.vz * extrapSec,
-        fuseRemainingSec: Math.max(0, g.fuseRemainingSec - extrapSec),
-      });
+      const out = this.acquireGrenadeSlot(poolIdx++);
+      out.id = g.id;
+      out.ownerId = g.ownerId;
+      out.team = g.team;
+      out.kind = g.kind;
+      out.x = g.x + g.vx * extrapSec;
+      out.y = Math.max(0.12, g.y + g.vy * extrapSec);
+      out.z = g.z + g.vz * extrapSec;
+      out.vx = g.vx;
+      out.vy = g.vy;
+      out.vz = g.vz;
+      out.fuseRemainingSec = Math.max(0, g.fuseRemainingSec - extrapSec);
+      this.grenadeResult.push(out);
     }
-    return result;
+    return this.grenadeResult;
   }
 
   /** Convenience helper using current server clock estimate minus `interpDelayMs`. */
@@ -513,67 +750,116 @@ export class SnapshotInterpolator {
     return this.sampleGrenadesAt(nowServerTimeMs - this.interpDelayMs);
   }
 
-  private snapshotToInterpolatedPlayer(
-    p: PlayerSnapshot,
-    extrapSec: number,
-  ): InterpolatedPlayerState {
-    const x = p.x + p.vx * extrapSec;
-    const y = p.y + (p.onGround ? 0 : p.vy * extrapSec);
-    const z = p.z + p.vz * extrapSec;
-    return {
-      id: p.id,
-      name: p.name,
-      team: p.team,
-      x,
-      y,
-      z,
-      vx: p.vx,
-      vy: p.vy,
-      vz: p.vz,
-      speed: p.alive ? Math.hypot(p.vx, p.vz) : 0,
-      yaw: p.yaw,
-      pitch: clampPitch(p.pitch),
-      onGround: p.onGround,
-      crouched: p.crouched,
-      hp: p.hp,
-      armor: p.armor,
-      hasHelmet: p.hasHelmet,
-      alive: p.alive,
-      weaponId: p.weaponId,
-      scoped: p.scoped,
-      reloading: p.reloading,
-      hasPrimary: p.hasPrimary,
-      hasC4: p.hasC4,
-      kills: p.kills,
-      deaths: p.deaths,
-    };
+  private acquirePlayerSlot(index: number): InterpolatedPlayerState {
+    let slot = this.playerPool[index];
+    if (!slot) {
+      slot = {
+        id: '',
+        name: '',
+        team: 'ct',
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        speed: 0,
+        yaw: 0,
+        pitch: 0,
+        onGround: true,
+        crouched: false,
+        hp: 0,
+        armor: 0,
+        hasHelmet: false,
+        alive: false,
+        weaponId: 'knife',
+        scoped: false,
+        reloading: false,
+        hasPrimary: false,
+        hasC4: false,
+        kills: 0,
+        deaths: 0,
+      };
+      this.playerPool[index] = slot;
+    }
+    return slot;
   }
 
-  private findBracketingPair(
-    renderTimeMs: number,
-  ):
-    | {
-        kind: 'interpolate';
-        prev: BufferedWorldSnapshot;
-        next: BufferedWorldSnapshot;
-        alpha: number;
-        spanSec: number;
-      }
-    | {
-        kind: 'single';
-        snap: BufferedWorldSnapshot;
-        extrapSec: number;
-      } {
+  private acquireGrenadeSlot(index: number): InterpolatedGrenadeState {
+    let slot = this.grenadePool[index];
+    if (!slot) {
+      slot = {
+        id: '',
+        ownerId: '',
+        team: 'ct',
+        kind: 'he',
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        fuseRemainingSec: 0,
+      };
+      this.grenadePool[index] = slot;
+    }
+    return slot;
+  }
+
+  private writeInterpolatedPlayer(
+    out: InterpolatedPlayerState,
+    p: PlayerSnapshot,
+    extrapSec: number,
+  ): void {
+    out.id = p.id;
+    out.name = p.name;
+    out.team = p.team;
+    out.x = p.x + p.vx * extrapSec;
+    out.y = p.y + (p.onGround ? 0 : p.vy * extrapSec);
+    out.z = p.z + p.vz * extrapSec;
+    out.vx = p.vx;
+    out.vy = p.vy;
+    out.vz = p.vz;
+    out.speed = p.alive ? Math.hypot(p.vx, p.vz) : 0;
+    out.yaw = p.yaw;
+    out.pitch = clampPitch(p.pitch);
+    out.onGround = p.onGround;
+    out.crouched = p.crouched;
+    out.hp = p.hp;
+    out.armor = p.armor;
+    out.hasHelmet = p.hasHelmet;
+    out.alive = p.alive;
+    out.weaponId = p.weaponId;
+    out.scoped = p.scoped;
+    out.reloading = p.reloading;
+    out.hasPrimary = p.hasPrimary;
+    out.hasC4 = p.hasC4;
+    out.kills = p.kills;
+    out.deaths = p.deaths;
+  }
+
+  private findBracketingPair(renderTimeMs: number) {
+    const res = this.bracketScratch;
     const first = this.buffer[0];
     const last = this.buffer[this.buffer.length - 1];
 
     if (renderTimeMs <= first.timeMs) {
-      return { kind: 'single', snap: first, extrapSec: 0 };
+      res.kind = 'single';
+      res.snap = first;
+      res.prev = null;
+      res.next = null;
+      res.extrapSec = 0;
+      return res;
     }
 
     if (renderTimeMs >= last.timeMs) {
       const extrapMs = Math.min(renderTimeMs - last.timeMs, MAX_EXTRAPOLATION_MS);
-      return { kind: 'single', snap: last, extrapSec: extrapMs / 1000 };
+      res.kind = 'single';
+      res.snap = last;
+      res.prev = null;
+      res.next = null;
+      res.extrapSec = extrapMs / 1000;
+      return res;
     }
 
     for (let i = this.buffer.length - 2; i >= 0; i--) {
@@ -582,17 +868,23 @@ export class SnapshotInterpolator {
       if (renderTimeMs >= prev.timeMs && renderTimeMs <= next.timeMs) {
         const spanMs = next.timeMs - prev.timeMs;
         const alpha = spanMs > 0 ? (renderTimeMs - prev.timeMs) / spanMs : 1;
-        return {
-          kind: 'interpolate',
-          prev,
-          next,
-          alpha: Math.max(0, Math.min(1, alpha)),
-          spanSec: spanMs / 1000,
-        };
+        res.kind = 'interpolate';
+        res.prev = prev;
+        res.next = next;
+        res.snap = null;
+        res.alpha = Math.max(0, Math.min(1, alpha));
+        res.spanSec = spanMs / 1000;
+        res.extrapSec = 0;
+        return res;
       }
     }
 
-    return { kind: 'single', snap: last, extrapSec: 0 };
+    res.kind = 'single';
+    res.snap = last;
+    res.prev = null;
+    res.next = null;
+    res.extrapSec = 0;
+    return res;
   }
 }
 
@@ -639,6 +931,7 @@ export interface NetClientCallbacks {
 export class NetClient {
   readonly predictor = new LocalPredictor();
   readonly interpolator: SnapshotInterpolator;
+  readonly clock = new MonotonicServerClock();
 
   private callbacks: NetClientCallbacks;
   private ws: WebSocket | null = null;
@@ -651,8 +944,6 @@ export class NetClient {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
 
   private rttMs = 0;
-  private hasClockSync = false;
-  private serverClockOffsetMs = 0;
   private latestSmokes: SmokeSnapshot[] = [];
   private latestBomb: BombSnapshot | null = null;
 
@@ -677,12 +968,13 @@ export class NetClient {
     return this.connected && this.ws?.readyState === WebSocket.OPEN;
   }
 
-  /** Estimated current server timestamp in ms (synced via welcome/pong/snapshot). */
+  /** Monotonically advancing estimated server timestamp in ms (synced exclusively via pong). */
   getEstimatedServerTimeMs(localNowMs = performance.now()): number {
-    if (!this.hasClockSync) {
-      return this.interpolator.getLatestTimeMs() ?? Date.now();
+    const sampled = this.clock.sample(localNowMs);
+    if (sampled !== null) {
+      return sampled;
     }
-    return localNowMs + this.serverClockOffsetMs;
+    return this.interpolator.getLatestTimeMs() ?? Date.now();
   }
 
   /** Sample interpolated remote players at current estimated server time minus interp delay. */
@@ -750,6 +1042,7 @@ export class NetClient {
     }
 
     this.closeSocketOnly();
+    this.clock.reset();
 
     const ws = new WebSocket(this.wsUrl);
     this.ws = ws;
@@ -799,6 +1092,7 @@ export class NetClient {
     this.stopPingLoop();
     this.closeSocketOnly();
     this.connected = false;
+    this.clock.reset();
     this.predictor.clear();
     this.interpolator.clear();
     this.latestSmokes = [];
@@ -891,14 +1185,13 @@ export class NetClient {
     switch (msg.type) {
       case 'welcome':
         this.clientId = msg.clientId;
-        this.syncServerClock(msg.serverTime, localNow);
+        this.clock.seed(msg.serverTime, localNow);
         this.callbacks.onWelcome?.(msg.clientId, msg.serverTime);
         break;
 
       case 'pong': {
-        const rtt = Math.max(0, localNow - msg.clientTime);
+        const rtt = this.clock.onPong(msg.serverTime, msg.clientTime, localNow);
         this.rttMs = this.rttMs === 0 ? Math.round(rtt) : Math.round(this.rttMs * 0.7 + rtt * 0.3);
-        this.syncServerClock(msg.serverTime + rtt * 0.5, localNow);
         this.callbacks.onPingUpdate?.(this.rttMs);
         break;
       }
@@ -937,7 +1230,6 @@ export class NetClient {
         break;
 
       case 'snapshot':
-        this.syncServerClock(msg.serverTime, localNow, 0.15);
         this.interpolator.pushSnapshot(msg.serverTime, msg.players, msg.grenades);
         this.latestSmokes = msg.smokes ?? [];
         this.latestBomb = msg.bomb ?? null;
@@ -951,16 +1243,6 @@ export class NetClient {
       case 'chat':
         this.callbacks.onChat?.(msg);
         break;
-    }
-  }
-
-  private syncServerClock(estimatedServerNowMs: number, localNowMs: number, blend = 0.25): void {
-    const sampleOffset = estimatedServerNowMs - localNowMs;
-    if (!this.hasClockSync || Math.abs(sampleOffset - this.serverClockOffsetMs) > 400) {
-      this.serverClockOffsetMs = sampleOffset;
-      this.hasClockSync = true;
-    } else {
-      this.serverClockOffsetMs = lerp(this.serverClockOffsetMs, sampleOffset, blend);
     }
   }
 

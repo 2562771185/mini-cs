@@ -7,11 +7,18 @@ import {
   type PlayerPhysicsState,
   type PlayerSnapshot,
 } from '../shared/index';
-import { ControlsManager, SCOPE_SENSITIVITY_MULT, TOUCH_RAD_PER_PIXEL } from './controls';
+import {
+  BASE_RAD_PER_PIXEL,
+  ControlsManager,
+  MAX_MOUSE_DELTA_PX,
+  SCOPE_SENSITIVITY_MULT,
+  TOUCH_RAD_PER_PIXEL,
+} from './controls';
 import { GyroAimController } from './gyro';
 import {
   LocalPredictor,
   MAX_EXTRAPOLATION_MS,
+  MonotonicServerClock,
   SnapshotInterpolator,
   lerpAngle,
 } from './net';
@@ -322,6 +329,83 @@ describe('LocalPredictor client prediction and reconciliation', () => {
     expect(predictor.getRenderErrorMagnitude()).toBe(0);
     expect(predictor.getRenderPosition()).toEqual({ x: 13, y: 0, z: -12 });
     expect(predictor.getState().yaw).toBeCloseTo(Math.PI, 5);
+  });
+
+  it('interpolates smoothly between prevState and state, preserves continuity on reconcile, and reuses out Vec3', () => {
+    const map = makeArenaMap();
+    const predictor = new LocalPredictor();
+    predictor.reset(makeSnapshot({ x: 0, y: 0, z: 0 }));
+
+    // Step twice forward (-Z)
+    const s1 = predictor.predictStep(makeInput(1, { forward: 1 }), map, 1.0);
+    const s2 = predictor.predictStep(makeInput(2, { forward: 1 }), map, 1.0);
+    expect(s2.z).toBeLessThan(s1.z);
+
+    // Midpoint alpha=0.5 sits halfway between s1 and s2, and reuses caller-supplied `out`
+    const out = { x: 99, y: 99, z: 99 };
+    const mid = predictor.getInterpolatedPosition(0.5, out);
+    expect(mid).toBe(out);
+    expect(mid.z).toBeCloseTo((s1.z + s2.z) * 0.5, 6);
+    expect(predictor.getInterpolatedPosition(0).z).toBeCloseTo(s1.z, 6);
+    expect(predictor.getInterpolatedPosition(1).z).toBeCloseTo(s2.z, 6);
+
+    // Server diverges slightly (dropped input 1) -> reconcile shifts prevState & sets renderError so alpha=0.5 stays continuous
+    const midBeforeReconcile = predictor.getInterpolatedPosition(0.5);
+    const res = predictor.reconcile(
+      makeSnapshot({ x: 0, y: 0, z: s1.z + 0.08, lastProcessedInputSeq: 1 }),
+      map,
+    );
+    expect(res.correctionDist).toBeGreaterThan(0.01);
+    const midAfterReconcile = predictor.getInterpolatedPosition(0.5);
+    expect(midAfterReconcile.z).toBeCloseTo(midBeforeReconcile.z, 5);
+
+    // Large teleport snaps both prevState and state so alpha=0 and alpha=1 agree immediately
+    predictor.reconcile(makeSnapshot({ x: 10, y: 0, z: 10, lastProcessedInputSeq: 2 }), map);
+    expect(predictor.getInterpolatedPosition(0)).toEqual({ x: 10, y: 0, z: 10 });
+    expect(predictor.getInterpolatedPosition(0.5)).toEqual({ x: 10, y: 0, z: 10 });
+  });
+});
+
+describe('MonotonicServerClock pong-only min-RTT sync', () => {
+  it('selects the minimum-RTT sample from the sliding window and advances strictly monotonically', () => {
+    const clock = new MonotonicServerClock();
+    // Seed at local=1000 -> server=50000 (initial offset 49000)
+    clock.seed(50000, 1000);
+    expect(clock.sample(1000)).toBe(50000);
+
+    // Feed 8 pong samples with jittery RTTs; true clean offset is 49010 (min RTT=4ms)
+    clock.onPong(50030, 1000, 1060); // rtt=60, offset=49000
+    clock.onPong(50068, 1050, 1054); // rtt=4,  offset=49016 (best)
+    clock.onPong(50140, 1080, 1180); // rtt=100, noisy spike offset=49010
+    expect(clock.getTargetOffsetMs()).toBeCloseTo(49016, 5);
+
+    // Slew forward smoothly toward higher target offset at <= 1.05x rate
+    let prev = clock.sample(1000)!;
+    for (let t = 1020; t <= 1200; t += 20) {
+      const cur = clock.sample(t)!;
+      expect(cur).toBeGreaterThanOrEqual(prev);
+      expect(cur - prev).toBeLessThanOrEqual(20 * 1.05 + 1e-6);
+      prev = cur;
+    }
+
+    // Sudden negative offset jump (8 new low-RTT samples shifted ~-117ms):
+    // serverTime = 48900 + sendT at midpoint (sendT + 1) => exact offset = 48899
+    // clock MUST NOT step backward — it slows down to 0.95x while remaining strictly monotonic!
+    for (let i = 0; i < 8; i++) {
+      const sendT = 1200 + i * 10;
+      clock.onPong(50000 + sendT - 1100, sendT, sendT + 2);
+    }
+    expect(clock.getTargetOffsetMs()).toBeCloseTo(48899, 5);
+
+    for (let t = 1220; t <= 1500; t += 20) {
+      const cur = clock.sample(t)!;
+      expect(cur).toBeGreaterThanOrEqual(prev);
+      expect(cur - prev).toBeGreaterThanOrEqual(20 * 0.95 - 1e-6);
+      prev = cur;
+    }
+
+    // Multiple samples at identical localNowMs return identical timestamp without drift
+    expect(clock.sample(1500)).toBe(prev);
   });
 });
 
@@ -858,6 +942,22 @@ describe('ControlsManager mobile touch mode', () => {
       controls.setSpectating(true);
       dispatchKeyDown('KeyZ');
       expect(radioToggleCount).toBe(1);
+
+      // High-DPI mouse flick: 600px passes unclipped, while extreme 2500px spike clamps to MAX_MOUSE_DELTA_PX (1200)
+      controls.setSpectating(false);
+      controls.setSensitivity(1.0);
+      controls.setLookAngles(0, 0);
+      for (const fn of docListeners.mousemove ?? []) {
+        fn({ movementX: 600, movementY: 0 });
+      }
+      expect(controls.getYaw()).toBeCloseTo(-600 * BASE_RAD_PER_PIXEL, 5);
+
+      controls.setLookAngles(0, 0);
+      for (const fn of docListeners.mousemove ?? []) {
+        fn({ movementX: 2500, movementY: 0 });
+      }
+      expect(MAX_MOUSE_DELTA_PX).toBe(1200);
+      expect(controls.getYaw()).toBeCloseTo(-1200 * BASE_RAD_PER_PIXEL, 5);
 
       controls.dispose();
     } finally {

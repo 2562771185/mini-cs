@@ -157,6 +157,7 @@ export class ScoreboardMenuView {
 
   private room: RoomDetail | null = null;
   private match: MatchState | null = null;
+  private bomb: BombSnapshot | null = null;
   private snapshots: readonly PlayerSnapshot[] = [];
   private localPlayerId: string | null = null;
   private localPingMs: number | null = null;
@@ -170,6 +171,16 @@ export class ScoreboardMenuView {
   private matchEndDeadlineMs = 0;
   private matchEndTimerId: number | null = null;
   private touchMode = false;
+
+  // Dirty-check caches to prevent 60Hz hidden DOM writes & Tab-held table rebuilds
+  private lastSbTimerText = '';
+  private lastSbTimerArmed = false;
+  private lastSbModeKey: GameMode | '' = '';
+  private lastSbMapKey: MapId | '' = '';
+  private lastLoadoutNoteMode: GameMode | '' = '';
+  private lastTeamBtnKey = '';
+  private lastSbBodySig = '';
+  private lastEndBodySig = '';
 
   // Scoreboard DOM
   private readonly sbLayer: HTMLDivElement;
@@ -856,33 +867,51 @@ export class ScoreboardMenuView {
     const prevId = this.room?.id ?? null;
     this.room = room;
     if (selfId) this.localPlayerId = selfId;
+    this.lastSbBodySig = '';
+    this.lastEndBodySig = '';
+    this.lastTeamBtnKey = '';
     if (!room || room.id !== prevId) {
       this.headshotsByPlayer.clear();
+      this.bomb = null;
+      this.lastSbTimerText = '';
+      this.lastSbTimerArmed = false;
       this.sbTimerEl.classList.remove('timer-c4-armed');
     }
     if (room) {
-      this.sbRoomNameEl.textContent = room.name;
-      this.sbModeBadgeEl.className = getModeBadgeClass(room.mode);
-      this.sbModeBadgeEl.textContent = getModeLabel(room.mode);
-      this.sbMapBadgeEl.textContent = getMapShortName(room.mapId);
+      if (this.sbRoomNameEl.textContent !== room.name) {
+        this.sbRoomNameEl.textContent = room.name;
+      }
+      this.syncHeaderBadges(room.mode, room.mapId);
       this.syncHostControlsVisibility();
-      this.syncLoadoutSectionVisibility();
+      this.syncPauseModeState();
       this.syncHostSelectorsFromRoom(room);
       this.updateTeamSwitchButtons();
       this.updateRestartButtonVisibility();
     }
-    if (this.scoreboardVisible) this.renderScoreboardInto(this.sbBodyEl);
-    if (this.matchEndOpen) this.renderScoreboardInto(this.endSbSlotEl);
+    if (this.scoreboardVisible) {
+      this.syncScoreboardHeader();
+      this.syncScoreboardBody(this.sbBodyEl, false);
+    }
+    if (this.matchEndOpen) {
+      this.syncScoreboardBody(this.endSbSlotEl, true);
+    }
   }
 
   public recordHeadshot(killerId: string): void {
     this.headshotsByPlayer.set(killerId, (this.headshotsByPlayer.get(killerId) ?? 0) + 1);
-    if (this.scoreboardVisible) this.renderScoreboardInto(this.sbBodyEl);
-    if (this.matchEndOpen) this.renderScoreboardInto(this.endSbSlotEl);
+    this.lastSbBodySig = '';
+    this.lastEndBodySig = '';
+    if (this.scoreboardVisible) this.syncScoreboardBody(this.sbBodyEl, false);
+    if (this.matchEndOpen) this.syncScoreboardBody(this.endSbSlotEl, true);
   }
 
   public resetMatchStats(): void {
     this.headshotsByPlayer.clear();
+    this.bomb = null;
+    this.lastSbBodySig = '';
+    this.lastEndBodySig = '';
+    this.lastSbTimerText = '';
+    this.lastSbTimerArmed = false;
     this.sbTimerEl.classList.remove('timer-c4-armed');
   }
 
@@ -894,44 +923,26 @@ export class ScoreboardMenuView {
   ): void {
     this.match = match;
     this.snapshots = players;
+    this.bomb = bomb ?? null;
     if (typeof localPingMs === 'number' && Number.isFinite(localPingMs)) {
       this.localPingMs = localPingMs;
     }
 
-    if (match) {
-      if (match.mode === 'defuse' && bomb?.state === 'planted') {
-        this.sbTimerEl.textContent = `C4 ${formatMatchTime(bomb.fuseRemainingSec)}`;
-        this.sbTimerEl.classList.add('timer-c4-armed');
-      } else {
-        const displayTime =
-          match.mode === 'defuse' ? match.roundTimerSec : match.timeRemainingSec;
-        this.sbTimerEl.textContent = formatMatchTime(displayTime);
-        this.sbTimerEl.classList.remove('timer-c4-armed');
-      }
-      this.sbModeBadgeEl.className = getModeBadgeClass(match.mode);
-      this.sbModeBadgeEl.textContent = getModeLabel(match.mode);
-      this.sbMapBadgeEl.textContent = getMapShortName(match.mapId);
-      this.syncLoadoutSectionVisibility();
-
-      if (match.mode === 'defuse') {
-        this.loadoutApplyNoteEl.textContent =
-          '经典爆破模式请按 B 或点击顶部「商店」使用资金购买武器与护甲。';
-      } else if (match.mode === 'gungame') {
-        this.loadoutApplyNoteEl.textContent = '军备竞赛模式武器随击杀等级自动升级。';
-      } else {
-        this.loadoutApplyNoteEl.textContent =
-          '提示：装备改动将在出生保护期间立即生效，否则于下次复活时自动换装。';
-      }
+    // Zero DOM work during normal 60Hz gameplay when all overlays are closed
+    if (!this.scoreboardVisible && !this.pauseOpen && !this.matchEndOpen) {
+      return;
     }
 
     if (this.pauseOpen) {
+      this.syncPauseModeState();
       this.updateTeamSwitchButtons();
     }
     if (this.scoreboardVisible) {
-      this.renderScoreboardInto(this.sbBodyEl);
+      this.syncScoreboardHeader();
+      this.syncScoreboardBody(this.sbBodyEl, false);
     }
     if (this.matchEndOpen) {
-      this.renderScoreboardInto(this.endSbSlotEl);
+      this.syncScoreboardBody(this.endSbSlotEl, true);
     }
   }
 
@@ -939,7 +950,8 @@ export class ScoreboardMenuView {
     this.scoreboardVisible = visible;
     this.sbLayer.classList.toggle('hidden', !visible);
     if (visible) {
-      this.renderScoreboardInto(this.sbBodyEl);
+      this.syncScoreboardHeader();
+      this.syncScoreboardBody(this.sbBodyEl, false);
     }
   }
 
@@ -947,9 +959,10 @@ export class ScoreboardMenuView {
     this.pauseOpen = true;
     this.pauseTitleEl.textContent = '战术菜单与设置';
     this.loadoutSectionEl.classList.remove('highlight-section');
-    this.syncLoadoutSectionVisibility();
+    this.syncPauseModeState();
     this.pauseLayer.classList.remove('hidden');
     this.renderPauseLoadoutCards();
+    this.lastTeamBtnKey = '';
     this.updateTeamSwitchButtons();
     this.syncHostControlsVisibility();
     if (this.room) this.syncHostSelectorsFromRoom(this.room);
@@ -961,9 +974,10 @@ export class ScoreboardMenuView {
     const loadoutDisabled = mode === 'defuse' || mode === 'gungame';
     this.pauseTitleEl.textContent = loadoutDisabled ? '战术菜单与设置' : '装备配置 (Loadout)';
     this.loadoutSectionEl.classList.toggle('highlight-section', !loadoutDisabled);
-    this.syncLoadoutSectionVisibility();
+    this.syncPauseModeState();
     this.pauseLayer.classList.remove('hidden');
     this.renderPauseLoadoutCards();
+    this.lastTeamBtnKey = '';
     this.updateTeamSwitchButtons();
     this.syncHostControlsVisibility();
     if (this.room) this.syncHostSelectorsFromRoom(this.room);
@@ -1034,7 +1048,8 @@ export class ScoreboardMenuView {
     }, 250);
 
     this.updateRestartButtonVisibility();
-    this.renderScoreboardInto(this.endSbSlotEl);
+    this.lastEndBodySig = '';
+    this.syncScoreboardBody(this.endSbSlotEl, true);
     this.endLayer.classList.remove('hidden');
   }
 
@@ -1052,6 +1067,8 @@ export class ScoreboardMenuView {
     this.setScoreboardVisible(false);
     this.closePauseMenu();
     this.hideMatchEnd();
+    this.lastSbTimerText = '';
+    this.lastSbTimerArmed = false;
     this.sbTimerEl.classList.remove('timer-c4-armed');
   }
 
@@ -1060,6 +1077,61 @@ export class ScoreboardMenuView {
     this.sbLayer.remove();
     this.endLayer.remove();
     this.pauseLayer.remove();
+  }
+
+  private syncHeaderBadges(mode: GameMode, mapId: MapId): void {
+    if (this.lastSbModeKey !== mode) {
+      this.lastSbModeKey = mode;
+      this.sbModeBadgeEl.className = getModeBadgeClass(mode);
+      this.sbModeBadgeEl.textContent = getModeLabel(mode);
+    }
+    if (this.lastSbMapKey !== mapId) {
+      this.lastSbMapKey = mapId;
+      this.sbMapBadgeEl.textContent = getMapShortName(mapId);
+    }
+  }
+
+  private syncScoreboardHeader(): void {
+    const match = this.match;
+    if (!match) return;
+
+    let timerText: string;
+    let armed: boolean;
+    if (match.mode === 'defuse' && this.bomb?.state === 'planted') {
+      timerText = `C4 ${formatMatchTime(this.bomb.fuseRemainingSec)}`;
+      armed = true;
+    } else {
+      const displayTime =
+        match.mode === 'defuse' ? match.roundTimerSec : match.timeRemainingSec;
+      timerText = formatMatchTime(displayTime);
+      armed = false;
+    }
+
+    if (this.lastSbTimerText !== timerText) {
+      this.lastSbTimerText = timerText;
+      this.sbTimerEl.textContent = timerText;
+    }
+    if (this.lastSbTimerArmed !== armed) {
+      this.lastSbTimerArmed = armed;
+      this.sbTimerEl.classList.toggle('timer-c4-armed', armed);
+    }
+    this.syncHeaderBadges(match.mode, match.mapId);
+  }
+
+  private syncPauseModeState(): void {
+    this.syncLoadoutSectionVisibility();
+    const mode = this.match?.mode ?? this.room?.mode;
+    if (!mode || this.lastLoadoutNoteMode === mode) return;
+    this.lastLoadoutNoteMode = mode;
+    if (mode === 'defuse') {
+      this.loadoutApplyNoteEl.textContent =
+        '经典爆破模式请按 B 或点击顶部「商店」使用资金购买武器与护甲。';
+    } else if (mode === 'gungame') {
+      this.loadoutApplyNoteEl.textContent = '军备竞赛模式武器随击杀等级自动升级。';
+    } else {
+      this.loadoutApplyNoteEl.textContent =
+        '提示：装备改动将在出生保护期间立即生效，否则于下次复活时自动换装。';
+    }
   }
 
   private isLocalHost(): boolean {
@@ -1073,7 +1145,10 @@ export class ScoreboardMenuView {
   private syncLoadoutSectionVisibility(): void {
     const mode = this.match?.mode ?? this.room?.mode ?? 'tdm';
     const disabled = mode === 'defuse' || mode === 'gungame';
-    this.loadoutSectionEl.classList.toggle('hidden', disabled);
+    const isHidden = this.loadoutSectionEl.classList.contains('hidden');
+    if (isHidden !== disabled) {
+      this.loadoutSectionEl.classList.toggle('hidden', disabled);
+    }
   }
 
   private syncHostSelectorsFromRoom(room: RoomDetail): void {
@@ -1122,6 +1197,9 @@ export class ScoreboardMenuView {
     const localSnap = this.snapshots.find((p) => p.id === this.localPlayerId);
     const localRoomPlayer = this.room?.players.find((p) => p.id === this.localPlayerId);
     const currentTeam = localSnap?.team ?? localRoomPlayer?.team ?? null;
+    const key = `${isTeamMode ? '1' : '0'}:${currentTeam ?? ''}`;
+    if (this.lastTeamBtnKey === key) return;
+    this.lastTeamBtnKey = key;
 
     this.switchCtBtn.classList.toggle('hidden', !isTeamMode);
     this.switchTBtn.classList.toggle('hidden', !isTeamMode);
@@ -1231,14 +1309,41 @@ export class ScoreboardMenuView {
     return rows;
   }
 
-  private renderScoreboardInto(container: HTMLElement): void {
-    container.innerHTML = '';
+  private syncScoreboardBody(container: HTMLElement, isMatchEnd: boolean): void {
     const allRows = this.collectScoreboardRows();
-    const specRows = allRows.filter((r) => r.team === 'spec');
-    const combatRows = allRows.filter((r) => r.team !== 'spec');
     const mode: GameMode = this.match?.mode ?? this.room?.mode ?? 'tdm';
     const scores = this.match?.scores ?? { ct: 0, t: 0 };
+    const scoreLimit = this.match?.scoreLimit ?? this.room?.scoreLimit ?? 25;
     const allowKick = this.isLocalHost() && !this.matchEndOpen;
+
+    let sig = `${mode}|${scores.ct}:${scores.t}|${scoreLimit}|${allowKick ? 1 : 0}|${this.localPlayerId ?? ''}`;
+    for (let i = 0; i < allRows.length; i++) {
+      const r = allRows[i];
+      sig += `;${r.id},${r.name},${r.team},${r.kills},${r.deaths},${r.headshots},${Math.max(0, Math.round(r.pingMs))},${r.alive ? 1 : 0},${r.isHost ? 1 : 0},${r.gunGameLevel}`;
+    }
+
+    if (isMatchEnd) {
+      if (this.lastEndBodySig === sig) return;
+      this.lastEndBodySig = sig;
+    } else {
+      if (this.lastSbBodySig === sig) return;
+      this.lastSbBodySig = sig;
+    }
+
+    this.renderScoreboardInto(container, allRows, mode, scores, scoreLimit, allowKick);
+  }
+
+  private renderScoreboardInto(
+    container: HTMLElement,
+    allRows: ScoreboardRowData[],
+    mode: GameMode,
+    scores: { ct: number; t: number },
+    limitLabel: number,
+    allowKick: boolean,
+  ): void {
+    container.innerHTML = '';
+    const specRows = allRows.filter((r) => r.team === 'spec');
+    const combatRows = allRows.filter((r) => r.team !== 'spec');
 
     if (mode === 'tdm' || mode === 'defuse') {
       const grid = document.createElement('div');
@@ -1253,7 +1358,6 @@ export class ScoreboardMenuView {
       );
       container.appendChild(grid);
     } else {
-      const limitLabel = this.match?.scoreLimit ?? this.room?.scoreLimit ?? 25;
       const title =
         mode === 'gungame'
           ? `军备竞赛排行榜 (${limitLabel} 级武器通关)`

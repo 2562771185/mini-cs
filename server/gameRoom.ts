@@ -92,6 +92,7 @@ export interface ClientConnection {
   pingMs: number;
   roomId: string | null;
   send(msg: ServerMessage): void;
+  sendRaw?(raw: string): void;
 }
 
 export interface GameRoomConfig {
@@ -172,7 +173,7 @@ interface RoomPlayer {
   highestReceivedSeq: number;
   lastProcessedInputSeq: number;
   inputTimeBudgetSec: number;
-  ticksSinceLastInput: number;
+  lastInputTick: number;
 }
 
 interface ActiveGrenade {
@@ -236,6 +237,14 @@ const MAX_LOSS_STREAK_BONUS_STEPS = 4;
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+function round3(v: number): number {
+  return Math.round(v * 1000) / 1000;
 }
 
 function dist3(a: Vec3, b: Vec3): number {
@@ -344,7 +353,11 @@ export class GameRoom {
   private tickNumber = 0;
   private loopTimer: NodeJS.Timeout | null = null;
   private lastLoopMs = 0;
+  private nextTickAtPerfMs = 0;
+  private loopEpochMs = 0;
+  private lastBroadcastServerTimeMs = 0;
   private accumulatorSec = 0;
+  private snapshotDirty = false;
   private destroyed = false;
 
   constructor(config: GameRoomConfig) {
@@ -447,13 +460,13 @@ export class GameRoom {
       mode: this.mode,
       mapId: this.mapId,
       weaponPreset: this.weaponPreset,
-      timeRemainingSec: Math.max(0, Number(this.timeRemainingSec.toFixed(2))),
+      timeRemainingSec: Math.max(0, round2(this.timeRemainingSec)),
       scoreLimit: this.scoreLimit,
       roundNumber: this.roundNumber,
       maxRounds: this.getMaxRounds(),
       roundPhase: this.roundPhase,
-      roundTimerSec: Math.max(0, Number(this.roundTimerSec.toFixed(2))),
-      buyTimeRemainingSec: Math.max(0, Number(this.buyTimeRemainingSec.toFixed(2))),
+      roundTimerSec: Math.max(0, round2(this.roundTimerSec)),
+      buyTimeRemainingSec: Math.max(0, round2(this.buyTimeRemainingSec)),
       scores: { ct: this.scores.ct, t: this.scores.t },
       winner: this.winner,
       winnerPlayerId: this.winnerPlayerId,
@@ -535,7 +548,7 @@ export class GameRoom {
       highestReceivedSeq: 0,
       lastProcessedInputSeq: 0,
       inputTimeBudgetSec: INITIAL_INPUT_BUDGET_SEC,
-      ticksSinceLastInput: 0,
+      lastInputTick: this.tickNumber,
     };
 
     let startedMatch = false;
@@ -592,9 +605,18 @@ export class GameRoom {
 
     const detail = this.getDetail();
     client.send({ type: 'room_joined', room: detail, selfId: client.id });
-    for (const other of this.players.values()) {
-      if (other.client.id !== client.id) {
-        other.client.send({ type: 'room_updated', room: detail });
+    if (this.players.size > 1) {
+      const updatedMsg: ServerMessage = { type: 'room_updated', room: detail };
+      let updatedRaw: string | null = null;
+      for (const other of this.players.values()) {
+        if (other.client.id !== client.id) {
+          if (other.client.sendRaw) {
+            if (updatedRaw === null) updatedRaw = JSON.stringify(updatedMsg);
+            other.client.sendRaw(updatedRaw);
+          } else {
+            other.client.send(updatedMsg);
+          }
+        }
       }
     }
 
@@ -662,7 +684,7 @@ export class GameRoom {
     if (this.mode === 'defuse' && this.phase === 'playing') {
       this.checkDefuseElimination();
     }
-    this.broadcastSnapshot();
+    this.markSnapshotDirty();
     this.onSummaryChange?.();
     return true;
   }
@@ -689,6 +711,8 @@ export class GameRoom {
     this.smokes = [];
     this.bomb = null;
     this.tickNumber = 0;
+    this.loopEpochMs = 0;
+    this.snapshotDirty = false;
   }
 
   public handlePlayerNameChanged(playerId: string): void {
@@ -712,7 +736,7 @@ export class GameRoom {
       if (this.mode === 'defuse' && this.phase === 'playing') {
         this.checkDefuseElimination();
       }
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
       return;
     }
 
@@ -733,7 +757,7 @@ export class GameRoom {
       this.spawnPlayer(player, true);
       this.refreshAllSpectators();
       this.broadcastRoomUpdated();
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
       return;
     }
 
@@ -803,7 +827,7 @@ export class GameRoom {
 
     this.refreshAllSpectators();
     this.broadcastRoomUpdated();
-    this.broadcastSnapshot();
+    this.markSnapshotDirty();
   }
 
   public handleSelectLoadout(playerId: string, loadout: Loadout): void {
@@ -840,7 +864,7 @@ export class GameRoom {
       this.applyLoadoutToPlayer(player, nextLoadout);
       player.pendingLoadout = null;
       this.broadcastRoomUpdated();
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
     } else {
       player.pendingLoadout = nextLoadout;
       this.broadcastRoomUpdated();
@@ -919,7 +943,7 @@ export class GameRoom {
       }
       player.money -= KEVLAR_PRICE;
       player.armor = MAX_PLAYER_ARMOR;
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
       return;
     }
 
@@ -951,7 +975,7 @@ export class GameRoom {
       player.money -= cost;
       player.armor = MAX_PLAYER_ARMOR;
       player.hasHelmet = true;
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
       return;
     }
 
@@ -981,7 +1005,7 @@ export class GameRoom {
       if (item === 'he') player.hasHe = true;
       else if (item === 'flash') player.hasFlash = true;
       else player.hasSmoke = true;
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
       return;
     }
 
@@ -1019,7 +1043,7 @@ export class GameRoom {
       player.scoped = false;
       player.sprayShotIndex = 0;
       this.broadcastRoomUpdated();
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
       return;
     }
 
@@ -1057,7 +1081,7 @@ export class GameRoom {
       player.scoped = false;
       player.sprayShotIndex = 0;
       this.broadcastRoomUpdated();
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
     }
   }
 
@@ -1098,9 +1122,15 @@ export class GameRoom {
 
     const isTeamMode = this.mode === 'tdm' || this.mode === 'defuse';
     if (isTeamMode && (player.team === 'ct' || player.team === 't')) {
+      let raw: string | null = null;
       for (const recipient of this.players.values()) {
         if (recipient.team === player.team || recipient.team === 'spec') {
-          recipient.client.send(msg);
+          if (recipient.client.sendRaw) {
+            if (raw === null) raw = JSON.stringify(msg);
+            recipient.client.sendRaw(raw);
+          } else {
+            recipient.client.send(msg);
+          }
         }
       }
     } else {
@@ -1122,7 +1152,7 @@ export class GameRoom {
     const candidates = this.getSpectateCandidates(player);
     if (targetId === null || candidates.length === 0) {
       player.spectatingTargetId = candidates.length > 0 ? candidates[0] : null;
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
       return;
     }
 
@@ -1137,13 +1167,13 @@ export class GameRoom {
         const nextIdx = (currIdx + delta + candidates.length) % candidates.length;
         player.spectatingTargetId = candidates[nextIdx];
       }
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
       return;
     }
 
     if (candidates.includes(targetId)) {
       player.spectatingTargetId = targetId;
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
     }
   }
 
@@ -1319,6 +1349,7 @@ export class GameRoom {
       return;
     }
     player.highestReceivedSeq = packet.seq;
+    player.lastInputTick = this.tickNumber;
 
     if (player.inputQueue.length >= MAX_INPUT_QUEUE_SIZE) {
       player.inputQueue.shift();
@@ -1397,7 +1428,7 @@ export class GameRoom {
       this.bomb.y = y;
       this.bomb.z = z;
     }
-    this.broadcastSnapshot();
+    this.markSnapshotDirty();
     return true;
   }
 
@@ -1419,7 +1450,7 @@ export class GameRoom {
       y: s.y,
       z: s.z,
       radius: s.radius,
-      remainingSec: Number(Math.max(0, s.remainingSec).toFixed(2)),
+      remainingSec: Math.max(0, round2(s.remainingSec)),
       maxDurationSec: s.maxDurationSec,
     }));
   }
@@ -1438,29 +1469,60 @@ export class GameRoom {
 
   private startLoop(): void {
     if (this.loopTimer || this.destroyed) return;
-    this.lastLoopMs = performance.now();
+    const nowPerf = performance.now();
+    this.lastLoopMs = nowPerf;
+    this.nextTickAtPerfMs = nowPerf + this.fixedDt * 1000;
     this.accumulatorSec = 0;
-    const intervalMs = Math.max(4, Math.floor(1000 / this.tickRate));
-    this.loopTimer = setInterval(() => {
-      const now = performance.now();
-      const elapsedSec = Math.min(MAX_FRAME_ACCUM_SEC, Math.max(0, (now - this.lastLoopMs) / 1000));
-      this.lastLoopMs = now;
+    if (this.loopEpochMs === 0) {
+      this.loopEpochMs = Date.now() - this.tickNumber * this.fixedDt * 1000;
+    }
+    this.scheduleNextLoopTick();
+  }
+
+  private scheduleNextLoopTick(): void {
+    if (this.destroyed || this.players.size === 0) {
+      this.stopLoop();
+      return;
+    }
+    const nowPerf = performance.now();
+    const delayMs = Math.max(0, Math.round(this.nextTickAtPerfMs - nowPerf));
+    this.loopTimer = setTimeout(() => {
+      this.loopTimer = null;
+      if (this.destroyed || this.players.size === 0) return;
+
+      const tickPerf = performance.now();
+      const elapsedSec = Math.min(
+        MAX_FRAME_ACCUM_SEC,
+        Math.max(0, (tickPerf - this.lastLoopMs) / 1000),
+      );
+      this.lastLoopMs = tickPerf;
       this.accumulatorSec += elapsedSec;
+
+      if (this.accumulatorSec < this.fixedDt && tickPerf + 0.5 >= this.nextTickAtPerfMs) {
+        this.accumulatorSec = this.fixedDt;
+      }
 
       while (this.accumulatorSec >= this.fixedDt) {
         this.stepTick(this.fixedDt);
         this.accumulatorSec -= this.fixedDt;
         if (this.destroyed || this.players.size === 0) {
           this.stopLoop();
-          break;
+          return;
         }
       }
-    }, intervalMs);
+
+      const stepMs = this.fixedDt * 1000;
+      this.nextTickAtPerfMs += stepMs;
+      if (this.nextTickAtPerfMs < tickPerf - stepMs * 2) {
+        this.nextTickAtPerfMs = tickPerf + stepMs;
+      }
+      this.scheduleNextLoopTick();
+    }, delayMs);
   }
 
   private stopLoop(): void {
     if (this.loopTimer) {
-      clearInterval(this.loopTimer);
+      clearTimeout(this.loopTimer);
       this.loopTimer = null;
     }
   }
@@ -1473,6 +1535,9 @@ export class GameRoom {
       this.timeRemainingSec = this.matchEndCountdownSec;
       if (this.matchEndCountdownSec <= 0) {
         this.resetMatch();
+        if (this.snapshotDirty) {
+          this.broadcastSnapshot();
+        }
         return;
       }
       for (const p of this.players.values()) {
@@ -1481,7 +1546,7 @@ export class GameRoom {
           p.lastProcessedInputSeq = pkt.seq;
         }
       }
-      if (this.tickNumber % this.snapshotIntervalTicks === 0) {
+      if (this.snapshotDirty || this.tickNumber % this.snapshotIntervalTicks === 0) {
         this.broadcastSnapshot();
       }
       return;
@@ -1518,8 +1583,8 @@ export class GameRoom {
       }
     }
 
-    // 4. Broadcast snapshot at configured snapshot rate (20Hz default)
-    if (this.tickNumber % this.snapshotIntervalTicks === 0) {
+    // 4. Coalesced end-of-tick snapshot flush (dirty state or scheduled 20Hz cadence)
+    if (this.snapshotDirty || this.tickNumber % this.snapshotIntervalTicks === 0) {
       this.broadcastSnapshot();
     }
   }
@@ -1568,7 +1633,7 @@ export class GameRoom {
       player.respawnTimerSec = Math.max(0, player.respawnTimerSec - dt);
       if (player.respawnTimerSec <= 0) {
         this.spawnPlayer(player, true);
-        this.broadcastSnapshot();
+        this.markSnapshotDirty();
       }
       return;
     }
@@ -1596,9 +1661,9 @@ export class GameRoom {
     }
 
     if (player.inputQueue.length === 0) {
-      player.ticksSinceLastInput += 1;
+      const idleTicks = this.tickNumber - player.lastInputTick;
       if (
-        player.ticksSinceLastInput >= IDLE_PHYSICS_THRESHOLD_TICKS &&
+        idleTicks >= IDLE_PHYSICS_THRESHOLD_TICKS &&
         (!player.physics.onGround ||
           Math.abs(player.physics.vx) > 1e-4 ||
           Math.abs(player.physics.vz) > 1e-4)
@@ -1608,6 +1673,7 @@ export class GameRoom {
           player.scoped && weapon.scopeMoveSpeedMult !== undefined
             ? weapon.scopeMoveSpeedMult
             : weapon.moveSpeedMult;
+        player.inputTimeBudgetSec = Math.max(0, player.inputTimeBudgetSec - tickDt);
         player.physics = stepPlayerPhysics(
           player.physics,
           {
@@ -1627,7 +1693,7 @@ export class GameRoom {
       return;
     }
 
-    player.ticksSinceLastInput = 0;
+    player.lastInputTick = this.tickNumber;
 
     let processed = 0;
     while (
@@ -2192,7 +2258,7 @@ export class GameRoom {
         radius,
         durationSec,
       });
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
       return;
     }
 
@@ -2259,8 +2325,8 @@ export class GameRoom {
         angleFactor = 0.12;
       }
 
-      const intensity = Number(clamp(distFactor * angleFactor, 0, 1).toFixed(3));
-      const durationSec = Number((maxBlindSec * intensity).toFixed(2));
+      const intensity = round3(clamp(distFactor * angleFactor, 0, 1));
+      const durationSec = round2(maxBlindSec * intensity);
       if (intensity > 0.05 && durationSec > 0.1) {
         victim.flashBlindSec = Math.max(victim.flashBlindSec, durationSec);
         this.broadcastEvent({
@@ -2423,7 +2489,7 @@ export class GameRoom {
     }
 
     if (this.phase === 'playing') {
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
     }
   }
 
@@ -2498,7 +2564,7 @@ export class GameRoom {
       this.bomb.defuseElapsedSec = 0;
     }
     if (cancelled) {
-      this.broadcastSnapshot();
+      this.markSnapshotDirty();
     }
   }
 
@@ -2575,7 +2641,7 @@ export class GameRoom {
               carrierId: p.client.id,
               carrierName: p.client.name,
             });
-            this.broadcastSnapshot();
+            this.markSnapshotDirty();
             break;
           }
         }
@@ -2719,7 +2785,7 @@ export class GameRoom {
       fuseSec: this.bombFuseTimeSec,
     });
     this.broadcastMatchState();
-    this.broadcastSnapshot();
+    this.markSnapshotDirty();
   }
 
   private completeBombDefuse(defuser: RoomPlayer): void {
@@ -2882,7 +2948,7 @@ export class GameRoom {
 
     this.broadcastMatchState();
     this.broadcastRoomUpdated();
-    this.broadcastSnapshot();
+    this.markSnapshotDirty();
   }
 
   private finishDefuseMatch(): void {
@@ -2948,7 +3014,7 @@ export class GameRoom {
     });
     this.broadcastMatchState();
     this.broadcastRoomUpdated();
-    this.broadcastSnapshot();
+    this.markSnapshotDirty();
   }
 
   private checkWinCondition(): void {
@@ -3068,7 +3134,7 @@ export class GameRoom {
     });
     this.broadcastMatchState();
     this.broadcastRoomUpdated();
-    this.broadcastSnapshot();
+    this.markSnapshotDirty();
     this.onSummaryChange?.();
   }
 
@@ -3132,7 +3198,7 @@ export class GameRoom {
     });
     this.broadcastMatchState();
     this.broadcastRoomUpdated();
-    this.broadcastSnapshot();
+    this.markSnapshotDirty();
     this.onSummaryChange?.();
   }
 
@@ -3244,6 +3310,7 @@ export class GameRoom {
     player.spectatingTargetId = null;
     player.inputQueue = [];
     player.inputTimeBudgetSec = INITIAL_INPUT_BUDGET_SEC;
+    player.lastInputTick = this.tickNumber;
 
     if (this.mode === 'defuse') {
       player.spawnProtectionSec = 0;
@@ -3502,13 +3569,9 @@ export class GameRoom {
       y: this.bomb.y,
       z: this.bomb.z,
       site: this.bomb.site,
-      fuseRemainingSec: Number(Math.max(0, this.bomb.fuseRemainingSec).toFixed(2)),
-      plantProgress: Number(
-        clamp(this.bomb.plantElapsedSec / this.bombPlantTimeSec, 0, 1).toFixed(3),
-      ),
-      defuseProgress: Number(
-        clamp(this.bomb.defuseElapsedSec / this.bombDefuseTimeSec, 0, 1).toFixed(3),
-      ),
+      fuseRemainingSec: Math.max(0, round2(this.bomb.fuseRemainingSec)),
+      plantProgress: round3(clamp(this.bomb.plantElapsedSec / this.bombPlantTimeSec, 0, 1)),
+      defuseProgress: round3(clamp(this.bomb.defuseElapsedSec / this.bombDefuseTimeSec, 0, 1)),
       planterId: this.bomb.planterId,
       defuserId: this.bomb.defuserId,
     };
@@ -3553,20 +3616,20 @@ export class GameRoom {
       hasHelmet: p.hasHelmet,
       money: p.money,
       alive: p.alive,
-      respawnTimerSec: Number(p.respawnTimerSec.toFixed(2)),
+      respawnTimerSec: round2(p.respawnTimerSec),
       activeSlot: p.activeSlot,
       weaponId,
       ammoInMag,
       ammoReserve,
       reloading: p.reloading,
-      reloadRemainingSec: Number(p.reloadRemainingSec.toFixed(2)),
+      reloadRemainingSec: round2(p.reloadRemainingSec),
       scoped: p.scoped,
       hasPrimary: p.hasPrimary,
       hasHe: p.hasHe,
       hasFlash: p.hasFlash,
       hasSmoke: p.hasSmoke,
       hasC4: p.hasC4,
-      flashBlindSec: Number(p.flashBlindSec.toFixed(2)),
+      flashBlindSec: round2(p.flashBlindSec),
       kills: p.kills,
       deaths: p.deaths,
       gunGameLevel: p.gunGameLevel,
@@ -3576,7 +3639,25 @@ export class GameRoom {
     };
   }
 
+  private markSnapshotDirty(): void {
+    this.snapshotDirty = true;
+  }
+
+  private getSimServerTimeMs(): number {
+    if (this.loopEpochMs === 0) {
+      this.loopEpochMs = Date.now() - this.tickNumber * this.fixedDt * 1000;
+    }
+    const simMs = Math.round(this.loopEpochMs + this.tickNumber * this.fixedDt * 1000);
+    if (simMs <= this.lastBroadcastServerTimeMs) {
+      this.lastBroadcastServerTimeMs += 1;
+      return this.lastBroadcastServerTimeMs;
+    }
+    this.lastBroadcastServerTimeMs = simMs;
+    return simMs;
+  }
+
   private broadcastSnapshot(): void {
+    this.snapshotDirty = false;
     if (this.players.size === 0) return;
 
     const players: PlayerSnapshot[] = [];
@@ -3595,13 +3676,13 @@ export class GameRoom {
       vx: g.vx,
       vy: g.vy,
       vz: g.vz,
-      fuseRemainingSec: Number(Math.max(0, g.fuseRemainingSec).toFixed(2)),
+      fuseRemainingSec: Math.max(0, round2(g.fuseRemainingSec)),
     }));
 
     this.broadcast({
       type: 'snapshot',
       tick: this.tickNumber,
-      serverTime: Date.now(),
+      serverTime: this.getSimServerTimeMs(),
       match: this.getMatchState(),
       players,
       grenades,
@@ -3623,8 +3704,15 @@ export class GameRoom {
   }
 
   private broadcast(msg: ServerMessage): void {
+    if (this.players.size === 0) return;
+    let raw: string | null = null;
     for (const p of this.players.values()) {
-      p.client.send(msg);
+      if (p.client.sendRaw) {
+        if (raw === null) raw = JSON.stringify(msg);
+        p.client.sendRaw(raw);
+      } else {
+        p.client.send(msg);
+      }
     }
   }
 }

@@ -418,17 +418,23 @@ export async function createGameServer(
   const pingTimers = new Set<NodeJS.Timeout>();
 
   wss.on('connection', (ws: WebSocket) => {
-    const send = (msg: ServerMessage): void => {
+    const sendRaw = (raw: string): void => {
       if (ws.readyState === WebSocket.OPEN) {
         try {
-          ws.send(JSON.stringify(msg));
+          ws.send(raw);
         } catch {
           // Ignore send errors on closing sockets
         }
       }
     };
 
-    const client = roomManager.addClient(send);
+    const send = (msg: ServerMessage): void => {
+      if (ws.readyState === WebSocket.OPEN) {
+        sendRaw(JSON.stringify(msg));
+      }
+    };
+
+    const client = roomManager.addClient(send, sendRaw);
 
     send({
       type: 'welcome',
